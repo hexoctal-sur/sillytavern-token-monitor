@@ -413,6 +413,62 @@ function findTriggerUserMessage() {
     return null;
 }
 
+/**
+ * For a database call, the deepest AI floor whose own text is quoted by the
+ * request is the floor being filled. Database fills also include the *current*
+ * plot block (`qrf_plot` / `qrf_plot_tasks`), which would otherwise make the
+ * plot-carrying message look like the newest AI message.
+ */
+function findFillFloor(requestTexts) {
+    const chat = ctx()?.chat ?? [];
+    const quoted = requestTexts
+        .map(item => (typeof item === 'string' ? item : item?.content))
+        .filter(text => typeof text === 'string' && text.length > 0);
+    if (quoted.length === 0) {
+        return null;
+    }
+
+    // Plot data can live on either side of the chat; strip every plot block
+    // from the quoted text before matching so only real message bodies remain.
+    const plotBlocks = [];
+    for (const message of chat) {
+        if (!message) {
+            continue;
+        }
+        if (typeof message.qrf_plot === 'string' && message.qrf_plot.length >= TEXT_MATCH_MIN_LENGTH) {
+            plotBlocks.push(message.qrf_plot);
+        }
+        if (message.qrf_plot_tasks && typeof message.qrf_plot_tasks === 'object') {
+            for (const value of Object.values(message.qrf_plot_tasks)) {
+                if (typeof value === 'string' && value.length >= TEXT_MATCH_MIN_LENGTH) {
+                    plotBlocks.push(value);
+                }
+            }
+        }
+    }
+
+    const withoutPlot = plotBlocks.length
+        ? quoted.map(text => plotBlocks.reduce((out, block) => out.split(block).join(''), text))
+        : quoted;
+
+    for (let i = chat.length - 1; i >= 0; i--) {
+        const message = chat[i];
+        if (!message || message.is_system === true || message.is_user === true) {
+            continue;
+        }
+        const mes = typeof message.mes === 'string' ? message.mes : '';
+        if (mes.length < FILL_TEXT_MIN_LENGTH) {
+            continue;
+        }
+        const hit = withoutPlot.some(text => text.includes(mes)
+            || (mes.includes(text) && text.length >= TEXT_MATCH_MIN_LENGTH));
+        if (hit) {
+            return message;
+        }
+    }
+    return null;
+}
+
 function findDeepestMatchingAiFloor(requestTexts) {
     const chat = ctx()?.chat ?? [];
 
@@ -516,11 +572,16 @@ async function recordPlotUsage(record) {
 }
 
 function recordFillUsage(record) {
-    const requestTexts = (record.requestTexts ?? [])
+    const requestTexts = record.requestTexts ?? [];
+    const quoted = requestTexts
         .map(item => item?.content)
         .filter(text => typeof text === 'string' && text.length > 0);
 
-    const target = findDeepestMatchingAiFloor(requestTexts) ?? findLatestAiFloor();
+    // Prefer the plot-stripped match: database fill prompts embed the current
+    // plot block, which otherwise points at the newest (plot) message.
+    const target = findFillFloor(quoted)
+        ?? findDeepestMatchingAiFloor(quoted)
+        ?? findLatestAiFloor();
 
     if (!target) {
         addUnattributed('fill', record);

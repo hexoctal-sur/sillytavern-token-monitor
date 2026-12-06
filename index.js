@@ -447,6 +447,45 @@ function findTriggerUserMessage() {
   }
   return null;
 }
+function findFillFloor(requestTexts) {
+  const chat = ctx2()?.chat ?? [];
+  const quoted = requestTexts.map((item) => typeof item === "string" ? item : item?.content).filter((text) => typeof text === "string" && text.length > 0);
+  if (quoted.length === 0) {
+    return null;
+  }
+  const plotBlocks = [];
+  for (const message of chat) {
+    if (!message) {
+      continue;
+    }
+    if (typeof message.qrf_plot === "string" && message.qrf_plot.length >= TEXT_MATCH_MIN_LENGTH) {
+      plotBlocks.push(message.qrf_plot);
+    }
+    if (message.qrf_plot_tasks && typeof message.qrf_plot_tasks === "object") {
+      for (const value of Object.values(message.qrf_plot_tasks)) {
+        if (typeof value === "string" && value.length >= TEXT_MATCH_MIN_LENGTH) {
+          plotBlocks.push(value);
+        }
+      }
+    }
+  }
+  const withoutPlot = plotBlocks.length ? quoted.map((text) => plotBlocks.reduce((out, block) => out.split(block).join(""), text)) : quoted;
+  for (let i = chat.length - 1; i >= 0; i--) {
+    const message = chat[i];
+    if (!message || message.is_system === true || message.is_user === true) {
+      continue;
+    }
+    const mes = typeof message.mes === "string" ? message.mes : "";
+    if (mes.length < FILL_TEXT_MIN_LENGTH) {
+      continue;
+    }
+    const hit = withoutPlot.some((text) => text.includes(mes) || mes.includes(text) && text.length >= TEXT_MATCH_MIN_LENGTH);
+    if (hit) {
+      return message;
+    }
+  }
+  return null;
+}
 function findDeepestMatchingAiFloor(requestTexts) {
   const chat = ctx2()?.chat ?? [];
   for (let i = chat.length - 1; i >= 0; i--) {
@@ -532,8 +571,9 @@ async function recordPlotUsage(record) {
   scheduleSave();
 }
 function recordFillUsage(record) {
-  const requestTexts = (record.requestTexts ?? []).map((item) => item?.content).filter((text) => typeof text === "string" && text.length > 0);
-  const target = findDeepestMatchingAiFloor(requestTexts) ?? findLatestAiFloor();
+  const requestTexts = record.requestTexts ?? [];
+  const quoted = requestTexts.map((item) => item?.content).filter((text) => typeof text === "string" && text.length > 0);
+  const target = findFillFloor(quoted) ?? findDeepestMatchingAiFloor(quoted) ?? findLatestAiFloor();
   if (!target) {
     addUnattributed("fill", record);
     return;
@@ -619,9 +659,35 @@ var FILL_WINDOW_TTL_MS = 12e4;
 var PLOT_WINDOW_TTL_MS = 18e4;
 var AUTOCARD_RETRY_INTERVAL_MS = 5e3;
 var AUTOCARD_RETRY_MAX = 60;
+var ACU_FETCH_MARK = Symbol.for("acu.internal-generation-fetch");
+var STORY_BODY_TYPES = /* @__PURE__ */ new Set([
+  "normal",
+  "continue",
+  "swipe",
+  "regenerate",
+  "append",
+  "appendfinal",
+  "impersonate",
+  "first_message"
+]);
+var DIRECT_GENERATE_PATTERNS = Object.freeze([
+  /\/chat\/completions$/,
+  /\/messages$/,
+  /\/responses$/,
+  /\/interactions$/,
+  /:generateContent$/,
+  /:streamGenerateContent$/
+]);
+var ACU_PLOT_MARKERS = Object.freeze([
+  "已发生的事件概览",
+  "<task_rules>",
+  "plotGreenlights"
+]);
 var classification = { mode: "auto", plotMarkers: [], fillMarkers: [] };
 var observer = { instance: null };
 var patchedWindows = /* @__PURE__ */ new Map();
+var WATCHDOG_INTERVAL_MS = 4e3;
+var watchdogTimer = null;
 var plotWindowOpen = false;
 var plotWindowTimer = null;
 var fillWindowOpen = false;
@@ -793,17 +859,103 @@ function collectSameOriginWindows(rootDocument, result) {
   });
   return result;
 }
+var FOREIGN_WRAPPER_MARKERS = Object.freeze([
+  "__twintailPlugin_fetch_v1__",
+  // 双马尾
+  "__acuHostGenerationInterceptor__",
+  // 龙血玄黄/ACU
+  "__wbmCacheInspectorPatchState"
+  // 世界书管理器
+]);
+function ownWrapperOf(fn) {
+  try {
+    return fn && fn.__tokenMonitorWrapperOf === true ? fn : null;
+  } catch {
+    return null;
+  }
+}
+function nextWrappedFetch(fn) {
+  for (const marker of FOREIGN_WRAPPER_MARKERS) {
+    try {
+      const original = fn?.[marker]?.original;
+      if (typeof original === "function" && original !== fn) {
+        return original;
+      }
+    } catch {
+    }
+  }
+  try {
+    if (typeof fn?.__tokenMonitorOriginal === "function" && fn.__tokenMonitorOriginal !== fn) {
+      return fn.__tokenMonitorOriginal;
+    }
+  } catch {
+  }
+  return null;
+}
+function chainHasOurWrapper(fn) {
+  let current = fn;
+  for (let depth = 0; depth < 16 && current; depth++) {
+    if (ownWrapperOf(current)) {
+      return true;
+    }
+    current = nextWrappedFetch(current);
+  }
+  return false;
+}
 function patchWindow(win, isMainWindow = false) {
-  if (!win || win.__tokenMonitorAuxHooked) {
+  if (!win) {
     return;
   }
   if (typeof win.fetch !== "function") {
     return;
   }
-  const original = win.fetch.bind(win);
-  patchedWindows.set(win, win.fetch);
-  win.fetch = createWrappedFetch(original, isMainWindow);
+  if (win.__tokenMonitorAuxHooked) {
+    const wrapper2 = win.__tokenMonitorAuxWrapper;
+    if (wrapper2) {
+      if (isWrapperLive(win, wrapper2) || chainHasOurWrapper(win.fetch)) {
+        return;
+      }
+      deactivateWindow(win);
+    } else if (win.fetch === win.__tokenMonitorAbsorbedFetch) {
+      return;
+    } else {
+      deactivateWindow(win);
+    }
+  }
+  const current = win.fetch;
+  if (chainHasOurWrapper(current)) {
+    patchedWindows.set(win, current);
+    win.__tokenMonitorAuxHooked = true;
+    win.__tokenMonitorAuxWrapper = current;
+    return;
+  }
+  const wrapper = createWrappedFetch(current.bind(win), isMainWindow);
+  try {
+    wrapper.__tokenMonitorWrapperOf = true;
+    wrapper.__tokenMonitorOriginal = current;
+  } catch {
+  }
+  try {
+    win.fetch = wrapper;
+  } catch {
+    return;
+  }
+  if (!isWrapperLive(win, wrapper)) {
+    try {
+      win.__tokenMonitorAuxHooked = true;
+      win.__tokenMonitorAuxWrapper = null;
+      win.__tokenMonitorAbsorbedFetch = win.fetch;
+    } catch {
+    }
+    return;
+  }
+  patchedWindows.set(win, current);
   win.__tokenMonitorAuxHooked = true;
+  win.__tokenMonitorAuxWrapper = wrapper;
+  try {
+    delete win.__tokenMonitorAbsorbedFetch;
+  } catch {
+  }
 }
 function pruneClosedWindows() {
   for (const win of [...patchedWindows.keys()]) {
@@ -821,6 +973,7 @@ function scanIframes() {
     return;
   }
   pruneClosedWindows();
+  patchWindow(window, true);
   for (const win of collectSameOriginWindows(document, [])) {
     patchWindow(win);
   }
@@ -831,6 +984,53 @@ function isGenerateUrl(url) {
   }
   const path = url.split("?")[0].split("#")[0];
   return path.endsWith(GENERATE_PATH);
+}
+function isDirectGenerateUrl(url) {
+  if (typeof url !== "string" || !url) {
+    return false;
+  }
+  const path = url.split("?")[0].split("#")[0];
+  return DIRECT_GENERATE_PATTERNS.some((pattern) => pattern.test(path));
+}
+function isDatabaseRequest(init) {
+  try {
+    return Boolean(init && typeof init === "object" && init[ACU_FETCH_MARK] === true);
+  } catch {
+    return false;
+  }
+}
+function isStoryBodyType(body) {
+  const type = body?.type;
+  return typeof type === "string" && STORY_BODY_TYPES.has(type.trim().toLowerCase());
+}
+function looksLikeGenerationBody(body) {
+  if (!body || typeof body !== "object") {
+    return false;
+  }
+  const turns = body.messages ?? body.contents;
+  if (Array.isArray(turns) && turns.length > 0) {
+    return true;
+  }
+  if (typeof body.prompt === "string" && body.prompt.length > 0) {
+    return true;
+  }
+  return false;
+}
+function isWrapperLive(win, wrapper) {
+  try {
+    return win.fetch === wrapper;
+  } catch {
+    return false;
+  }
+}
+function deactivateWindow(win) {
+  patchedWindows.delete(win);
+  try {
+    delete win.__tokenMonitorAuxHooked;
+    delete win.__tokenMonitorAuxWrapper;
+    delete win.__tokenMonitorAbsorbedFetch;
+  } catch {
+  }
 }
 function contentToText(content) {
   if (typeof content === "string") {
@@ -845,21 +1045,98 @@ function contentToText(content) {
   return String(content);
 }
 function extractRequestTexts(body) {
-  return (body.messages ?? []).map((message) => ({
+  const turns = Array.isArray(body?.messages) ? body.messages : Array.isArray(body?.contents) ? body.contents : [];
+  const texts = turns.map((message) => ({
     role: message?.role,
-    content: contentToText(message?.content)
+    content: messageTextOf(message)
   }));
+  if (texts.length === 0 && typeof body?.prompt === "string" && body.prompt) {
+    texts.push({ role: "user", content: body.prompt });
+  }
+  return texts;
 }
 function matchMarkers(text, markers) {
   return markers.some((marker) => marker && text.includes(marker));
 }
-function classifyAtRequest(body) {
-  const requestText = extractRequestTexts(body).map((item) => item.content).join("\n");
-  if (matchMarkers(requestText, classification.plotMarkers)) {
+function messageTextOf(message) {
+  const content = message?.content;
+  if (typeof content === "string") {
+    return content;
+  }
+  if (Array.isArray(content)) {
+    const parts = content.map((part) => typeof part?.text === "string" ? part.text : "").join("\n");
+    if (parts) {
+      return parts;
+    }
+  }
+  if (Array.isArray(message?.parts)) {
+    return message.parts.map((part) => typeof part?.text === "string" ? part.text : "").join("\n");
+  }
+  return "";
+}
+function requestToolNames(body) {
+  const names = /* @__PURE__ */ new Set();
+  for (const tool of Array.isArray(body?.tools) ? body.tools : []) {
+    const name = tool?.function?.name ?? tool?.name;
+    if (typeof name === "string" && name) {
+      names.add(name);
+    }
+  }
+  for (const tool of Array.isArray(body?.toolConfig?.functionCallingConfig?.allowedFunctionNames) ? body.toolConfig.functionCallingConfig.allowedFunctionNames : []) {
+    if (typeof tool === "string") {
+      names.add(tool);
+    }
+  }
+  return names;
+}
+function hasFillTool(body) {
+  const names = requestToolNames(body);
+  return names.has("table_edit") || names.has("table_sql");
+}
+function isFillRequestText(text) {
+  return text.includes("一次性提交本轮全部表格修改") || text.includes("表格修改只能通过 table_edit 工具提交") || text.includes("<tableEdit>");
+}
+function classifyDatabaseRequest(body) {
+  if (hasFillTool(body)) {
+    return "fill";
+  }
+  const turns = Array.isArray(body?.messages) ? body.messages : Array.isArray(body?.contents) ? body.contents : [];
+  const texts = turns.map(messageTextOf).filter(Boolean);
+  if (texts.length === 0) {
+    return null;
+  }
+  const isFill = texts.some(isFillRequestText);
+  if (isFill) {
+    return "fill";
+  }
+  const isPlot = texts.some((text) => matchMarkers(text, ACU_PLOT_MARKERS));
+  if (isPlot) {
     return "plot";
   }
-  if (matchMarkers(requestText, classification.fillMarkers)) {
-    return "fill";
+  return null;
+}
+function classifyAtRequest(body, { database = false } = {}) {
+  if (classification.plotMarkers.length || classification.fillMarkers.length) {
+    const requestText = extractRequestTexts(body).map((item) => item.content).join("\n");
+    if (matchMarkers(requestText, classification.plotMarkers)) {
+      return "plot";
+    }
+    if (matchMarkers(requestText, classification.fillMarkers)) {
+      return "fill";
+    }
+  }
+  if (database) {
+    const fromContent = classifyDatabaseRequest(body);
+    if (fromContent) {
+      return fromContent;
+    }
+    if (fillWindowOpen) {
+      return "fill";
+    }
+    if (plotWindowOpen) {
+      return "plot";
+    }
+    return null;
   }
   if (classification.mode === "markers-only") {
     return null;
@@ -951,6 +1228,25 @@ function absorbChunk(state, chunk) {
       }
     }
   }
+  if (chunk.type === "message_start" && chunk.message && typeof chunk.message === "object") {
+    if (typeof chunk.message.content === "string") {
+      state.text += chunk.message.content;
+    }
+    if (chunk.message.usage && typeof chunk.message.usage === "object") {
+      state.usage = mergeUsage(state.usage, chunk.message.usage);
+    }
+  }
+  if (chunk.type === "content_block_delta" && chunk.delta && typeof chunk.delta === "object") {
+    if (typeof chunk.delta.text === "string") {
+      state.text += chunk.delta.text;
+    }
+    if (typeof chunk.delta.thinking === "string") {
+      state.text += chunk.delta.thinking;
+    }
+  }
+  if (chunk.type === "message_delta" && chunk.usage && typeof chunk.usage === "object") {
+    state.usage = mergeUsage(state.usage, chunk.usage);
+  }
   if (Array.isArray(chunk.candidates)) {
     for (const candidate of chunk.candidates) {
       const parts = candidate?.content?.parts;
@@ -960,10 +1256,23 @@ function absorbChunk(state, chunk) {
     }
   }
   if (chunk.usage && typeof chunk.usage === "object") {
-    state.usage = chunk.usage;
+    state.usage = mergeUsage(state.usage, chunk.usage);
   } else if (chunk.usageMetadata && typeof chunk.usageMetadata === "object") {
-    state.usage = chunk.usageMetadata;
+    state.usage = mergeUsage(state.usage, chunk.usageMetadata);
   }
+}
+function mergeUsage(previous, next) {
+  if (!previous || typeof previous !== "object") {
+    return { ...next };
+  }
+  const merged = { ...previous };
+  for (const [key, value] of Object.entries(next)) {
+    if (value === null || value === void 0) {
+      continue;
+    }
+    merged[key] = value;
+  }
+  return merged;
 }
 function parseResponseBody(raw) {
   const source = typeof raw === "string" ? raw : "";
@@ -1013,6 +1322,11 @@ function collectResponse(response, onDone) {
 }
 function createWrappedFetch(original, isMainWindow) {
   return async function tokenMonitorFetch(input, init) {
+    const rawInput = typeof input === "string" ? null : input;
+    const method = String(init?.method ?? rawInput?.method ?? "GET").toUpperCase();
+    if (method !== "POST") {
+      return original(input, init);
+    }
     const url = typeof input === "string" ? input : input?.url ?? "";
     let body = null;
     try {
@@ -1023,20 +1337,25 @@ function createWrappedFetch(original, isMainWindow) {
     } catch {
       body = null;
     }
-    const interceptable = isGenerateUrl(url) && Boolean(body);
-    const mainCapture = isMainWindow && interceptable && typeof globalThis.__tokenMonitorClaimMainFetch === "function" && globalThis.__tokenMonitorClaimMainFetch() ? {
+    const database = isDatabaseRequest(init);
+    const storyLike = isStoryBodyType(body);
+    const databaseAux = isMainWindow && database && !storyLike;
+    const interceptable = (isGenerateUrl(url) || database && isDirectGenerateUrl(url)) && looksLikeGenerationBody(body);
+    const mainCapture = isMainWindow && interceptable && !databaseAux && typeof globalThis.__tokenMonitorClaimMainFetch === "function" && globalThis.__tokenMonitorClaimMainFetch() ? {
       model: typeof body?.model === "string" ? body.model : "",
       request: body
     } : null;
-    const record = !isMainWindow && interceptable && Array.isArray(body?.messages) && body.messages.length > 0 ? {
+    const requestTexts = interceptable && (!isMainWindow || databaseAux) ? extractRequestTexts(body) : [];
+    const auxCandidate = !mainCapture && requestTexts.length > 0;
+    const record = auxCandidate ? {
       seq: ++seq,
       ts: Date.now(),
-      model: body.model || "",
-      requestTexts: extractRequestTexts(body),
+      model: typeof body.model === "string" ? body.model : "",
+      requestTexts,
       stream: Boolean(body.stream),
       responseText: "",
       usage: null,
-      categoryHint: classifyAtRequest(body),
+      categoryHint: classifyAtRequest(body, { database }),
       chatLenAt: getChatLength()
     } : null;
     const response = await original(input, init);
@@ -1114,18 +1433,29 @@ function installAuxFetchInterceptor() {
     observer.instance = new MutationObserver(() => scanIframes());
     observer.instance.observe(document.documentElement, { childList: true, subtree: true });
   }
+  if (!watchdogTimer) {
+    watchdogTimer = setInterval(() => scanIframes(), WATCHDOG_INTERVAL_MS);
+  }
 }
 function uninstallAuxFetchInterceptor() {
   for (const [win, original] of patchedWindows) {
     try {
-      win.fetch = original;
+      const wrapper = win.__tokenMonitorAuxWrapper;
+      if (wrapper && isWrapperLive(win, wrapper)) {
+        win.fetch = original;
+      }
       delete win.__tokenMonitorAuxHooked;
+      delete win.__tokenMonitorAuxWrapper;
     } catch {
     }
   }
   patchedWindows.clear();
   observer.instance?.disconnect();
   observer.instance = null;
+  if (watchdogTimer) {
+    clearInterval(watchdogTimer);
+    watchdogTimer = null;
+  }
   stopAutoCardRetry();
   unregisterAutoCardHooks();
   uninstallClassifierEvents();

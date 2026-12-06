@@ -24,10 +24,51 @@ const PLOT_WINDOW_TTL_MS = 180000;
 const AUTOCARD_RETRY_INTERVAL_MS = 5000;
 const AUTOCARD_RETRY_MAX = 60;
 
+/**
+ * Marker the 龙血玄黄/ACU database stamps onto `fetch` init objects for its own
+ * background generations (`Symbol.for` is shared across realms). It is the only
+ * reliable way to tell a database call apart from the host's main generation
+ * when both use the same window and the same endpoint.
+ */
+const ACU_FETCH_MARK = Symbol.for('acu.internal-generation-fetch');
+
+/**
+ * Generation types SillyTavern puts in the request body. Anything else (or no
+ * `type` at all) on the main window is a background call.
+ */
+const STORY_BODY_TYPES = new Set([
+    'normal', 'continue', 'swipe', 'regenerate', 'append', 'appendfinal',
+    'impersonate', 'first_message',
+]);
+
+/** Provider-native generation endpoints (used when the database bypasses ST). */
+const DIRECT_GENERATE_PATTERNS = Object.freeze([
+    /\/chat\/completions$/,
+    /\/messages$/,
+    /\/responses$/,
+    /\/interactions$/,
+    /:generateContent$/,
+    /:streamGenerateContent$/,
+]);
+
+/** Structural plot markers from the database's plot prompt builder. */
+const ACU_PLOT_MARKERS = Object.freeze([
+    '已发生的事件概览',
+    '<task_rules>',
+    'plotGreenlights',
+]);
+
 const classification = { mode: 'auto', plotMarkers: [], fillMarkers: [] };
 
 const observer = { instance: null };
 const patchedWindows = new Map();
+/**
+ * Periodic re-check: other extensions re-wrap/restore `fetch` at any time. The
+ * check only compares function identities, so running it while a generation
+ * streams is harmless.
+ */
+const WATCHDOG_INTERVAL_MS = 4000;
+let watchdogTimer = null;
 
 let plotWindowOpen = false;
 let plotWindowTimer = null;
@@ -237,17 +278,128 @@ function collectSameOriginWindows(rootDocument, result) {
     return result;
 }
 
+/**
+ * Markers of foreign `fetch` wrappers that expose the function they wrap. They
+ * let us see through the chain instead of blindly stacking another wrapper
+ * (which would count the same request twice).
+ */
+const FOREIGN_WRAPPER_MARKERS = Object.freeze([
+    '__twintailPlugin_fetch_v1__',        // 双马尾
+    '__acuHostGenerationInterceptor__',   // 龙血玄黄/ACU
+    '__wbmCacheInspectorPatchState',      // 世界书管理器
+]);
+
+function ownWrapperOf(fn) {
+    try {
+        return fn && fn.__tokenMonitorWrapperOf === true ? fn : null;
+    } catch {
+        return null;
+    }
+}
+
+function nextWrappedFetch(fn) {
+    for (const marker of FOREIGN_WRAPPER_MARKERS) {
+        try {
+            const original = fn?.[marker]?.original;
+            if (typeof original === 'function' && original !== fn) {
+                return original;
+            }
+        } catch {
+            /* ignore */
+        }
+    }
+    try {
+        if (typeof fn?.__tokenMonitorOriginal === 'function' && fn.__tokenMonitorOriginal !== fn) {
+            return fn.__tokenMonitorOriginal;
+        }
+    } catch {
+        /* ignore */
+    }
+    return null;
+}
+
+/** True when our wrapper is still somewhere in this window's fetch chain. */
+function chainHasOurWrapper(fn) {
+    let current = fn;
+    for (let depth = 0; depth < 16 && current; depth++) {
+        if (ownWrapperOf(current)) {
+            return true;
+        }
+        current = nextWrappedFetch(current);
+    }
+    return false;
+}
+
 function patchWindow(win, isMainWindow = false) {
-    if (!win || win.__tokenMonitorAuxHooked) {
+    if (!win) {
         return;
     }
     if (typeof win.fetch !== 'function') {
         return;
     }
-    const original = win.fetch.bind(win);
-    patchedWindows.set(win, win.fetch);
-    win.fetch = createWrappedFetch(original, isMainWindow);
+    if (win.__tokenMonitorAuxHooked) {
+        const wrapper = win.__tokenMonitorAuxWrapper;
+        if (wrapper) {
+            // Another extension may replace `fetch` after we install (双马尾
+            // wraps and restores it). Reinstall only when our wrapper is gone
+            // from the whole chain.
+            if (isWrapperLive(win, wrapper) || chainHasOurWrapper(win.fetch)) {
+                return;
+            }
+            deactivateWindow(win);
+        } else if (win.fetch === win.__tokenMonitorAbsorbedFetch) {
+            // An accessor guard swallowed the assignment and nothing has
+            // changed since; assume it still delegates to our wrapper instead
+            // of stacking a new one on every scan.
+            return;
+        } else {
+            deactivateWindow(win);
+        }
+    }
+
+    const current = win.fetch;
+    if (chainHasOurWrapper(current)) {
+        // Somebody wrapped us: requests are still observed through our layer.
+        patchedWindows.set(win, current);
+        win.__tokenMonitorAuxHooked = true;
+        win.__tokenMonitorAuxWrapper = current;
+        return;
+    }
+
+    const wrapper = createWrappedFetch(current.bind(win), isMainWindow);
+    try {
+        wrapper.__tokenMonitorWrapperOf = true;
+        wrapper.__tokenMonitorOriginal = current;
+    } catch {
+        /* ignore */
+    }
+    try {
+        win.fetch = wrapper;
+    } catch {
+        return;
+    }
+    if (!isWrapperLive(win, wrapper)) {
+        // An accessor guard (world-book manager and friends) absorbed the
+        // assignment. Remember the current fetch identity: it is re-evaluated
+        // only if that identity changes, so the guard cannot make us install a
+        // fresh (duplicate) wrapper on every scan.
+        try {
+            win.__tokenMonitorAuxHooked = true;
+            win.__tokenMonitorAuxWrapper = null;
+            win.__tokenMonitorAbsorbedFetch = win.fetch;
+        } catch {
+            /* ignore */
+        }
+        return;
+    }
+    patchedWindows.set(win, current);
     win.__tokenMonitorAuxHooked = true;
+    win.__tokenMonitorAuxWrapper = wrapper;
+    try {
+        delete win.__tokenMonitorAbsorbedFetch;
+    } catch {
+        /* ignore */
+    }
 }
 
 function pruneClosedWindows() {
@@ -267,6 +419,9 @@ function scanIframes() {
         return;
     }
     pruneClosedWindows();
+    // The main window is rescanned too: its `fetch` can be restored or
+    // re-wrapped by other extensions at any time.
+    patchWindow(window, true);
     for (const win of collectSameOriginWindows(document, [])) {
         patchWindow(win);
     }
@@ -278,6 +433,75 @@ function isGenerateUrl(url) {
     }
     const path = url.split('?')[0].split('#')[0];
     return path.endsWith(GENERATE_PATH);
+}
+
+/** Whether a URL is a provider-native generation endpoint (database 直连 mode). */
+function isDirectGenerateUrl(url) {
+    if (typeof url !== 'string' || !url) {
+        return false;
+    }
+    const path = url.split('?')[0].split('#')[0];
+    return DIRECT_GENERATE_PATTERNS.some(pattern => pattern.test(path));
+}
+
+/** The database's own background generation, flagged on the `fetch` init. */
+function isDatabaseRequest(init) {
+    try {
+        return Boolean(init && typeof init === 'object' && init[ACU_FETCH_MARK] === true);
+    } catch {
+        return false;
+    }
+}
+
+function isStoryBodyType(body) {
+    const type = body?.type;
+    return typeof type === 'string' && STORY_BODY_TYPES.has(type.trim().toLowerCase());
+}
+
+/**
+ * A provider-native call only counts when it actually looks like a generation
+ * request, so unrelated same-origin POSTs (files, chat storage, …) are ignored.
+ */
+function looksLikeGenerationBody(body) {
+    if (!body || typeof body !== 'object') {
+        return false;
+    }
+    const turns = body.messages ?? body.contents;
+    if (Array.isArray(turns) && turns.length > 0) {
+        return true;
+    }
+    // Text-completion payloads carry one raw prompt string.
+    if (typeof body.prompt === 'string' && body.prompt.length > 0) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Make sure a wrapped `fetch` is the one actually installed on the window.
+ *
+ * Other extensions (notably 双马尾) re-wrap or restore `window.fetch` after
+ * they load. Our wrapper then remains on the window chain only if it is still
+ * `win.fetch`; otherwise the window is marked as stale so installation is
+ * retried instead of silently observing nothing.
+ */
+function isWrapperLive(win, wrapper) {
+    try {
+        return win.fetch === wrapper;
+    } catch {
+        return false;
+    }
+}
+
+function deactivateWindow(win) {
+    patchedWindows.delete(win);
+    try {
+        delete win.__tokenMonitorAuxHooked;
+        delete win.__tokenMonitorAuxWrapper;
+        delete win.__tokenMonitorAbsorbedFetch;
+    } catch {
+        /* ignore */
+    }
 }
 
 function contentToText(content) {
@@ -294,25 +518,131 @@ function contentToText(content) {
 }
 
 function extractRequestTexts(body) {
-    return (body.messages ?? []).map(message => ({
+    const turns = Array.isArray(body?.messages)
+        ? body.messages
+        : (Array.isArray(body?.contents) ? body.contents : []);
+    const texts = turns.map(message => ({
         role: message?.role,
-        content: contentToText(message?.content),
+        content: messageTextOf(message),
     }));
+    if (texts.length === 0 && typeof body?.prompt === 'string' && body.prompt) {
+        texts.push({ role: 'user', content: body.prompt });
+    }
+    return texts;
 }
 
 function matchMarkers(text, markers) {
     return markers.some(marker => marker && text.includes(marker));
 }
 
-function classifyAtRequest(body) {
-    const requestText = extractRequestTexts(body).map(item => item.content).join('\n');
-
-    if (matchMarkers(requestText, classification.plotMarkers)) {
-        return 'plot';
+function messageTextOf(message) {
+    const content = message?.content;
+    if (typeof content === 'string') {
+        return content;
     }
-    if (matchMarkers(requestText, classification.fillMarkers)) {
+    if (Array.isArray(content)) {
+        const parts = content.map(part => (typeof part?.text === 'string' ? part.text : '')).join('\n');
+        if (parts) {
+            return parts;
+        }
+    }
+    if (Array.isArray(message?.parts)) {
+        return message.parts.map(part => (typeof part?.text === 'string' ? part.text : '')).join('\n');
+    }
+    return '';
+}
+
+/** Tool names of a generation request, both OpenAI and Gemini shapes. */
+function requestToolNames(body) {
+    const names = new Set();
+    for (const tool of Array.isArray(body?.tools) ? body.tools : []) {
+        const name = tool?.function?.name ?? tool?.name;
+        if (typeof name === 'string' && name) {
+            names.add(name);
+        }
+    }
+    for (const tool of Array.isArray(body?.toolConfig?.functionCallingConfig?.allowedFunctionNames)
+        ? body.toolConfig.functionCallingConfig.allowedFunctionNames
+        : []) {
+        if (typeof tool === 'string') {
+            names.add(tool);
+        }
+    }
+    return names;
+}
+
+/** Whether a request carries the database's table-fill tool. */
+function hasFillTool(body) {
+    const names = requestToolNames(body);
+    return names.has('table_edit') || names.has('table_sql');
+}
+
+function isFillRequestText(text) {
+    return text.includes('一次性提交本轮全部表格修改')
+        || text.includes('表格修改只能通过 table_edit 工具提交')
+        || text.includes('<tableEdit>');
+}
+
+/**
+ * Content evidence for a database request whose window/flag does not say what
+ * it is. Only the strongest signals are used so that summaries, keyword calls
+ * and world-book agents fall through to `other` instead of polluting a category.
+ */
+function classifyDatabaseRequest(body) {
+    if (hasFillTool(body)) {
         return 'fill';
     }
+    const turns = Array.isArray(body?.messages)
+        ? body.messages
+        : (Array.isArray(body?.contents) ? body.contents : []);
+    const texts = turns.map(messageTextOf).filter(Boolean);
+    if (texts.length === 0) {
+        return null;
+    }
+    // `includes` on each turn avoids copying a 100k-token prompt into one
+    // joined string on every request.
+    const isFill = texts.some(isFillRequestText);
+    if (isFill) {
+        return 'fill';
+    }
+    const isPlot = texts.some(text => matchMarkers(text, ACU_PLOT_MARKERS));
+    if (isPlot) {
+        return 'plot';
+    }
+    return null;
+}
+
+function classifyAtRequest(body, { database = false } = {}) {
+    // Explicit user markers win over everything: they exist precisely to fix
+    // cases the built-in heuristics get wrong. The text is only joined when at
+    // least one marker is configured, keeping huge prompts cheap.
+    if (classification.plotMarkers.length || classification.fillMarkers.length) {
+        const requestText = extractRequestTexts(body).map(item => item.content).join('\n');
+        if (matchMarkers(requestText, classification.plotMarkers)) {
+            return 'plot';
+        }
+        if (matchMarkers(requestText, classification.fillMarkers)) {
+            return 'fill';
+        }
+    }
+
+    if (database) {
+        // Database calls whose purpose is not proven by the request content are
+        // left unclassified, so the response can still prove a plot result and
+        // anything else simply becomes `other`.
+        const fromContent = classifyDatabaseRequest(body);
+        if (fromContent) {
+            return fromContent;
+        }
+        if (fillWindowOpen) {
+            return 'fill';
+        }
+        if (plotWindowOpen) {
+            return 'plot';
+        }
+        return null;
+    }
+
     if (classification.mode === 'markers-only') {
         return null;
     }
@@ -411,6 +741,29 @@ function absorbChunk(state, chunk) {
         }
     }
 
+    // Anthropic Messages streaming: `message_start` carries the prompt usage,
+    // `content_block_delta` carries the text, `message_delta` carries the final
+    // output count. Merge instead of replace so the input count is not lost.
+    if (chunk.type === 'message_start' && chunk.message && typeof chunk.message === 'object') {
+        if (typeof chunk.message.content === 'string') {
+            state.text += chunk.message.content;
+        }
+        if (chunk.message.usage && typeof chunk.message.usage === 'object') {
+            state.usage = mergeUsage(state.usage, chunk.message.usage);
+        }
+    }
+    if (chunk.type === 'content_block_delta' && chunk.delta && typeof chunk.delta === 'object') {
+        if (typeof chunk.delta.text === 'string') {
+            state.text += chunk.delta.text;
+        }
+        if (typeof chunk.delta.thinking === 'string') {
+            state.text += chunk.delta.thinking;
+        }
+    }
+    if (chunk.type === 'message_delta' && chunk.usage && typeof chunk.usage === 'object') {
+        state.usage = mergeUsage(state.usage, chunk.usage);
+    }
+
     // Gemini native streamGenerateContent: candidates[].content.parts[].text
     if (Array.isArray(chunk.candidates)) {
         for (const candidate of chunk.candidates) {
@@ -422,10 +775,25 @@ function absorbChunk(state, chunk) {
     }
 
     if (chunk.usage && typeof chunk.usage === 'object') {
-        state.usage = chunk.usage;
+        state.usage = mergeUsage(state.usage, chunk.usage);
     } else if (chunk.usageMetadata && typeof chunk.usageMetadata === 'object') {
-        state.usage = chunk.usageMetadata;
+        state.usage = mergeUsage(state.usage, chunk.usageMetadata);
     }
+}
+
+/** Shallow-merge partial usage payloads, keeping earlier non-null fields. */
+function mergeUsage(previous, next) {
+    if (!previous || typeof previous !== 'object') {
+        return { ...next };
+    }
+    const merged = { ...previous };
+    for (const [key, value] of Object.entries(next)) {
+        if (value === null || value === undefined) {
+            continue;
+        }
+        merged[key] = value;
+    }
+    return merged;
 }
 
 /**
@@ -505,6 +873,14 @@ function collectResponse(response, onDone) {
 
 function createWrappedFetch(original, isMainWindow) {
     return async function tokenMonitorFetch(input, init) {
+        // Only POSTs can be generations. Skipping everything else avoids
+        // parsing the body of chat/file/settings GETs on every call.
+        const rawInput = typeof input === 'string' ? null : input;
+        const method = String(init?.method ?? rawInput?.method ?? 'GET').toUpperCase();
+        if (method !== 'POST') {
+            return original(input, init);
+        }
+
         const url = typeof input === 'string' ? input : (input?.url ?? '');
         let body = null;
         try {
@@ -522,9 +898,22 @@ function createWrappedFetch(original, isMainWindow) {
         // The request body is handed over too: `generate_data.prompt` can be
         // incomplete for some channels (that is where a bogus constant input
         // count came from), while the body is exactly what went over the wire.
-        const interceptable = isGenerateUrl(url) && Boolean(body);
+        const database = isDatabaseRequest(init);
+        const storyLike = isStoryBodyType(body);
+        // The database stamps a fetch flag on every call it sends. A flagged
+        // call carrying a story `type` is its "零层正文" replay of the host
+        // generation (the type is preserved on purpose); everything else it
+        // sends is a supplemental call, even though it leaves through the main
+        // window and therefore used to be invisible to this extension.
+        const databaseAux = isMainWindow && database && !storyLike;
+        // Provider-native endpoints only count for database traffic; any other
+        // same-origin POST to e.g. `/v1/messages` is not a generation.
+        const interceptable = (isGenerateUrl(url) || (database && isDirectGenerateUrl(url)))
+            && looksLikeGenerationBody(body);
+
         const mainCapture = isMainWindow
             && interceptable
+            && !databaseAux
             && typeof globalThis.__tokenMonitorClaimMainFetch === 'function'
             && globalThis.__tokenMonitorClaimMainFetch()
                 ? {
@@ -533,19 +922,24 @@ function createWrappedFetch(original, isMainWindow) {
                 }
                 : null;
 
-        const record = !isMainWindow
-            && interceptable
-            && Array.isArray(body?.messages)
-            && body.messages.length > 0
+        // Supplemental calls: everything from the TavernHelper iframe plus the
+        // database's own requests. Main-window calls that are not flagged by the
+        // database are left alone: they belong to SillyTavern's generation
+        // lifecycle (main / quiet / generateRaw) and capturing them here could
+        // double-count a request the main capture failed to claim.
+        const requestTexts = (interceptable && (!isMainWindow || databaseAux)) ? extractRequestTexts(body) : [];
+        const auxCandidate = !mainCapture && requestTexts.length > 0;
+
+        const record = auxCandidate
             ? {
                 seq: ++seq,
                 ts: Date.now(),
-                model: body.model || '',
-                requestTexts: extractRequestTexts(body),
+                model: typeof body.model === 'string' ? body.model : '',
+                requestTexts,
                 stream: Boolean(body.stream),
                 responseText: '',
                 usage: null,
-                categoryHint: classifyAtRequest(body),
+                categoryHint: classifyAtRequest(body, { database }),
                 chatLenAt: getChatLength(),
             }
             : null;
@@ -647,13 +1041,24 @@ export function installAuxFetchInterceptor() {
         observer.instance = new MutationObserver(() => scanIframes());
         observer.instance.observe(document.documentElement, { childList: true, subtree: true });
     }
+
+    if (!watchdogTimer) {
+        // Cheap identity check only: reinstall a wrapper that another
+        // extension replaced or restored, and re-read `window.fetch` so the
+        // main-window capture keeps working after plugin load-order changes.
+        watchdogTimer = setInterval(() => scanIframes(), WATCHDOG_INTERVAL_MS);
+    }
 }
 
 export function uninstallAuxFetchInterceptor() {
     for (const [win, original] of patchedWindows) {
         try {
-            win.fetch = original;
+            const wrapper = win.__tokenMonitorAuxWrapper;
+            if (wrapper && isWrapperLive(win, wrapper)) {
+                win.fetch = original;
+            }
             delete win.__tokenMonitorAuxHooked;
+            delete win.__tokenMonitorAuxWrapper;
         } catch {
             /* ignore */
         }
@@ -662,6 +1067,11 @@ export function uninstallAuxFetchInterceptor() {
 
     observer.instance?.disconnect();
     observer.instance = null;
+
+    if (watchdogTimer) {
+        clearInterval(watchdogTimer);
+        watchdogTimer = null;
+    }
 
     stopAutoCardRetry();
     unregisterAutoCardHooks();
