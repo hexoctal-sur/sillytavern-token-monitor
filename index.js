@@ -660,6 +660,7 @@ var PLOT_WINDOW_TTL_MS = 18e4;
 var AUTOCARD_RETRY_INTERVAL_MS = 5e3;
 var AUTOCARD_RETRY_MAX = 60;
 var ACU_FETCH_MARK = Symbol.for("acu.internal-generation-fetch");
+var COUNTED_FETCH_MARK = Symbol.for("tokenmonitor.counted-fetch");
 var STORY_BODY_TYPES = /* @__PURE__ */ new Set([
   "normal",
   "continue",
@@ -829,6 +830,13 @@ function collectSameOriginWindows(rootDocument, result) {
     return result;
   }
   iframes.forEach((iframe) => {
+    const frameId = String(iframe?.id || "");
+    if (frameId && PRISTINE_FETCH_FRAME_IDS.includes(frameId)) {
+      return;
+    }
+    if (iframe?.hasAttribute?.("data-token-monitor-skip")) {
+      return;
+    }
     if (!iframe.__tokenMonitorLoadBound) {
       iframe.__tokenMonitorLoadBound = true;
       iframe.addEventListener("load", () => scanIframes());
@@ -1002,6 +1010,78 @@ function isDatabaseRequest(init) {
 function isStoryBodyType(body) {
   const type = body?.type;
   return typeof type === "string" && STORY_BODY_TYPES.has(type.trim().toLowerCase());
+}
+var DEDUPE_TTL_MS = 150;
+var dedupeSeen = /* @__PURE__ */ new Map();
+var countedResponses = /* @__PURE__ */ new WeakSet();
+function claimResponseOnce(response) {
+  if (!response || typeof response !== "object") {
+    return true;
+  }
+  if (countedResponses.has(response)) {
+    return false;
+  }
+  countedResponses.add(response);
+  return true;
+}
+var PRISTINE_FETCH_FRAME_IDS = Object.freeze([
+  "twintail-pristine-fetch-frame"
+]);
+function signatureHash(text) {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36) + ":" + text.length;
+}
+function pruneDedupe(now) {
+  for (const [key, ts] of dedupeSeen) {
+    if (now - ts > DEDUPE_TTL_MS * 4) {
+      dedupeSeen.delete(key);
+    }
+  }
+}
+function isInitCounted(init) {
+  try {
+    return Boolean(init && typeof init === "object" && init[COUNTED_FETCH_MARK] === true);
+  } catch {
+    return false;
+  }
+}
+function markInitCounted(init) {
+  try {
+    if (init && typeof init === "object" && Object.isExtensible(init)) {
+      Object.defineProperty(init, COUNTED_FETCH_MARK, {
+        value: true,
+        enumerable: true,
+        configurable: true
+      });
+    }
+  } catch {
+  }
+}
+function claimRequestSignature(signature) {
+  const now = Date.now();
+  const seen = dedupeSeen.get(signature);
+  if (seen !== void 0 && now - seen <= DEDUPE_TTL_MS) {
+    return false;
+  }
+  dedupeSeen.set(signature, now);
+  if (dedupeSeen.size > 64) {
+    pruneDedupe(now);
+  }
+  return true;
+}
+function claimRequestOnce(init, signature) {
+  if (isInitCounted(init)) {
+    return false;
+  }
+  if (!claimRequestSignature(signature)) {
+    return false;
+  }
+  markInitCounted(init);
+  return true;
 }
 function looksLikeGenerationBody(body) {
   if (!body || typeof body !== "object") {
@@ -1327,12 +1407,15 @@ function createWrappedFetch(original, isMainWindow) {
     if (method !== "POST") {
       return original(input, init);
     }
+    if (!init && input && typeof input === "object" && typeof input.clone === "function" && !isDatabaseRequest(input)) {
+      return original(input);
+    }
     const url = typeof input === "string" ? input : input?.url ?? "";
+    const rawBody = init?.body ?? (input && typeof input === "object" ? input.body : null);
     let body = null;
     try {
-      const raw = init?.body ?? (input && typeof input === "object" ? input.body : null);
-      if (typeof raw === "string") {
-        body = JSON.parse(raw);
+      if (typeof rawBody === "string") {
+        body = JSON.parse(rawBody);
       }
     } catch {
       body = null;
@@ -1341,12 +1424,23 @@ function createWrappedFetch(original, isMainWindow) {
     const storyLike = isStoryBodyType(body);
     const databaseAux = isMainWindow && database && !storyLike;
     const interceptable = (isGenerateUrl(url) || database && isDirectGenerateUrl(url)) && looksLikeGenerationBody(body);
-    const mainCapture = isMainWindow && interceptable && !databaseAux && typeof globalThis.__tokenMonitorClaimMainFetch === "function" && globalThis.__tokenMonitorClaimMainFetch() ? {
+    const signature = interceptable ? [
+      url,
+      typeof body?.model === "string" ? body.model : "",
+      typeof body?.type === "string" ? body.type : "",
+      typeof rawBody === "string" ? signatureHash(rawBody) : ""
+    ].join("|") : "";
+    const duplicate = interceptable && isInitCounted(init);
+    const mainCapture = !duplicate && interceptable && isMainWindow && !databaseAux && typeof globalThis.__tokenMonitorClaimMainFetch === "function" && globalThis.__tokenMonitorClaimMainFetch() ? {
       model: typeof body?.model === "string" ? body.model : "",
       request: body
     } : null;
-    const requestTexts = interceptable && (!isMainWindow || databaseAux) ? extractRequestTexts(body) : [];
-    const auxCandidate = !mainCapture && requestTexts.length > 0;
+    if (mainCapture) {
+      markInitCounted(init);
+      claimRequestSignature(signature);
+    }
+    const requestTexts = !duplicate && !mainCapture && interceptable && (!isMainWindow || databaseAux) ? extractRequestTexts(body) : [];
+    const auxCandidate = !mainCapture && requestTexts.length > 0 && claimRequestOnce(init, signature);
     const record = auxCandidate ? {
       seq: ++seq,
       ts: Date.now(),
@@ -1359,7 +1453,9 @@ function createWrappedFetch(original, isMainWindow) {
       chatLenAt: getChatLength()
     } : null;
     const response = await original(input, init);
-    if (mainCapture) {
+    const needsDelivery = Boolean(mainCapture || record);
+    const freshResponse = needsDelivery ? claimResponseOnce(response) : true;
+    if (mainCapture && freshResponse) {
       collectResponse(response, ({ text, usage }) => {
         if (typeof globalThis.__tokenMonitorDeliverMainUsage === "function") {
           void globalThis.__tokenMonitorDeliverMainUsage({
@@ -1371,7 +1467,7 @@ function createWrappedFetch(original, isMainWindow) {
         }
       });
     }
-    if (record) {
+    if (record && freshResponse) {
       try {
         collectResponse(response, ({ text, usage }) => {
           record.responseText = text;

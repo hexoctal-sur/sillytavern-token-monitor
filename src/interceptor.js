@@ -33,6 +33,19 @@ const AUTOCARD_RETRY_MAX = 60;
 const ACU_FETCH_MARK = Symbol.for('acu.internal-generation-fetch');
 
 /**
+ * Stamped on the `fetch` init object to prove *this* layer already counted the
+ * call. Other extensions (双马尾, the database, world-book manager) wrap
+ * `window.fetch` and sometimes their wrappers end up stacked in front of ours
+ * in more than one place (main window + a helper frame, or a wrapper that both
+ * calls us and forwards to another wrapper that also calls us). Without this
+ * the same request was recorded 2–3 times with identical numbers.
+ *
+ * A Symbol is used so no plugin can observe or serialize it, and identity is
+ * compared on the init object itself, not on the parsed body.
+ */
+const COUNTED_FETCH_MARK = Symbol.for('tokenmonitor.counted-fetch');
+
+/**
  * Generation types SillyTavern puts in the request body. Anything else (or no
  * `type` at all) on the main window is a background call.
  */
@@ -243,6 +256,16 @@ function collectSameOriginWindows(rootDocument, result) {
     }
 
     iframes.forEach(iframe => {
+        // Helper frames (双马尾's pristine-fetch frame, sandboxed utility
+        // frames) must stay unwrapped: they exist to bypass extensions.
+        const frameId = String(iframe?.id || '');
+        if (frameId && PRISTINE_FETCH_FRAME_IDS.includes(frameId)) {
+            return;
+        }
+        if (iframe?.hasAttribute?.('data-token-monitor-skip')) {
+            return;
+        }
+
         if (!iframe.__tokenMonitorLoadBound) {
             iframe.__tokenMonitorLoadBound = true;
             iframe.addEventListener('load', () => scanIframes());
@@ -456,6 +479,132 @@ function isDatabaseRequest(init) {
 function isStoryBodyType(body) {
     const type = body?.type;
     return typeof type === 'string' && STORY_BODY_TYPES.has(type.trim().toLowerCase());
+}
+
+/* ------------------------------------------------------------------ *
+ * Request-level de-duplication
+ *
+ * One logical request can pass through several `fetch` wrappers (our main
+ * window wrapper, the database's host interceptor, 双马尾's wrapper, and any
+ * same-origin helper frame we patched). Each layer used to create its own
+ * record, so a single fill/plot call showed up 2–3 times with identical
+ * numbers. Two independent guards stop that:
+ *   1. a Symbol stamped on the init object (identity fast path), and
+ *   2. a short-lived signature window for wrappers that rebuild `init`.
+ * ------------------------------------------------------------------ */
+
+const DEDUPE_TTL_MS = 150;
+const dedupeSeen = new Map();
+
+/**
+ * Responses already handed to the recorder. Every wrapper of one dispatch
+ * receives the *same* Response object, so object identity is the one signal
+ * that cannot be defeated by a rebuilt `init` or a re-created request body.
+ */
+const countedResponses = new WeakSet();
+
+function claimResponseOnce(response) {
+    if (!response || typeof response !== 'object') {
+        return true;
+    }
+    if (countedResponses.has(response)) {
+        return false;
+    }
+    countedResponses.add(response);
+    return true;
+}
+
+/**
+ * Frames that exist only to hand extensions a pristine (unwrapped) `fetch`.
+ * Patching them would put our recorder *behind* other plugins' escape hatch, so
+ * one call would be counted both by the window wrapper and by the frame
+ * wrapper — exactly the "one request, three identical records" bug.
+ */
+const PRISTINE_FETCH_FRAME_IDS = Object.freeze([
+    'twintail-pristine-fetch-frame',
+]);
+
+function signatureHash(text) {
+    // FNV-1a: cheap, allocation-free, good enough for the short dedupe window.
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) {
+        hash ^= text.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193);
+    }
+    return (hash >>> 0).toString(36) + ':' + text.length;
+}
+
+function pruneDedupe(now) {
+    for (const [key, ts] of dedupeSeen) {
+        if (now - ts > DEDUPE_TTL_MS * 4) {
+            dedupeSeen.delete(key);
+        }
+    }
+}
+
+function isInitCounted(init) {
+    try {
+        return Boolean(init && typeof init === 'object' && init[COUNTED_FETCH_MARK] === true);
+    } catch {
+        return false;
+    }
+}
+
+function markInitCounted(init) {
+    try {
+        if (init && typeof init === 'object' && Object.isExtensible(init)) {
+            // Enumerable so `{ ...init }` spreads (双马尾 / database wrappers
+            // rebuild the init object) carry the mark along. Symbol keys are
+            // ignored by JSON.stringify, so it never reaches the wire.
+            Object.defineProperty(init, COUNTED_FETCH_MARK, {
+                value: true,
+                enumerable: true,
+                configurable: true,
+            });
+        }
+    } catch {
+        /* frozen init: the signature guard still covers it */
+    }
+}
+
+/**
+ * Record a request signature; true when this exact call was already handled.
+ *
+ * The window must stay short: the database legitimately sends *identical*
+ * requests back-to-back (three fill batches with the same table snapshot look
+ * exactly alike), and those are separate billed calls. Only wrappers of one
+ * dispatch collapse here, and they always run in the same microtask burst —
+ * hence a few hundred ms, not seconds.
+ */
+function claimRequestSignature(signature) {
+    const now = Date.now();
+    const seen = dedupeSeen.get(signature);
+    if (seen !== undefined && now - seen <= DEDUPE_TTL_MS) {
+        return false;
+    }
+    dedupeSeen.set(signature, now);
+    if (dedupeSeen.size > 64) {
+        pruneDedupe(now);
+    }
+    return true;
+}
+
+/**
+ * Take ownership of one logical request. Returns false when another layer of
+ * this extension (or another plugin's copy of our wrapper) already did.
+ *
+ * Both guards are set here, at the moment the record/claim is actually taken,
+ * so a layered wrapper can never consume the signature without recording.
+ */
+function claimRequestOnce(init, signature) {
+    if (isInitCounted(init)) {
+        return false;
+    }
+    if (!claimRequestSignature(signature)) {
+        return false;
+    }
+    markInitCounted(init);
+    return true;
 }
 
 /**
@@ -881,12 +1030,20 @@ function createWrappedFetch(original, isMainWindow) {
             return original(input, init);
         }
 
+        // Some callers pass a `Request` object with no `init`; do not record
+        // these unless the database flagged them, because the body cannot be
+        // read synchronously without consuming the request.
+        if (!init && input && typeof input === 'object' && typeof input.clone === 'function'
+            && !isDatabaseRequest(input)) {
+            return original(input);
+        }
+
         const url = typeof input === 'string' ? input : (input?.url ?? '');
+        const rawBody = init?.body ?? (input && typeof input === 'object' ? input.body : null);
         let body = null;
         try {
-            const raw = init?.body ?? (input && typeof input === 'object' ? input.body : null);
-            if (typeof raw === 'string') {
-                body = JSON.parse(raw);
+            if (typeof rawBody === 'string') {
+                body = JSON.parse(rawBody);
             }
         } catch {
             body = null;
@@ -911,8 +1068,24 @@ function createWrappedFetch(original, isMainWindow) {
         const interceptable = (isGenerateUrl(url) || (database && isDirectGenerateUrl(url)))
             && looksLikeGenerationBody(body);
 
-        const mainCapture = isMainWindow
+        // A request may pass through several of our wrappers and past several
+        // plugins, so the same call can reach this layer more than once. The
+        // first layer to reach this point owns the call; the Symbol makes the
+        // second pass cheap and exact, the signature covers rebuilt init objects.
+        const signature = interceptable
+            ? [
+                url,
+                typeof body?.model === 'string' ? body.model : '',
+                typeof body?.type === 'string' ? body.type : '',
+                typeof rawBody === 'string' ? signatureHash(rawBody) : '',
+            ].join('|')
+            : '';
+
+        const duplicate = interceptable && isInitCounted(init);
+
+        const mainCapture = !duplicate
             && interceptable
+            && isMainWindow
             && !databaseAux
             && typeof globalThis.__tokenMonitorClaimMainFetch === 'function'
             && globalThis.__tokenMonitorClaimMainFetch()
@@ -922,13 +1095,22 @@ function createWrappedFetch(original, isMainWindow) {
                 }
                 : null;
 
+        if (mainCapture) {
+            markInitCounted(init);
+            claimRequestSignature(signature);
+        }
+
         // Supplemental calls: everything from the TavernHelper iframe plus the
         // database's own requests. Main-window calls that are not flagged by the
         // database are left alone: they belong to SillyTavern's generation
         // lifecycle (main / quiet / generateRaw) and capturing them here could
         // double-count a request the main capture failed to claim.
-        const requestTexts = (interceptable && (!isMainWindow || databaseAux)) ? extractRequestTexts(body) : [];
-        const auxCandidate = !mainCapture && requestTexts.length > 0;
+        const requestTexts = (!duplicate && !mainCapture && interceptable && (!isMainWindow || databaseAux))
+            ? extractRequestTexts(body)
+            : [];
+        const auxCandidate = !mainCapture
+            && requestTexts.length > 0
+            && claimRequestOnce(init, signature);
 
         const record = auxCandidate
             ? {
@@ -946,7 +1128,16 @@ function createWrappedFetch(original, isMainWindow) {
 
         const response = await original(input, init);
 
-        if (mainCapture) {
+        // Last line of defence: two wrappers of the same dispatch resolve with
+        // the same Response. Counting the response object itself (not the
+        // request) makes duplicates impossible even if init was rebuilt twice.
+        // Only a layer that actually has something to deliver may claim it, so
+        // a duplicate wrapper cannot swallow the response from the layer that
+        // holds the record.
+        const needsDelivery = Boolean(mainCapture || record);
+        const freshResponse = needsDelivery ? claimResponseOnce(response) : true;
+
+        if (mainCapture && freshResponse) {
             collectResponse(response, ({ text, usage }) => {
                 if (typeof globalThis.__tokenMonitorDeliverMainUsage === 'function') {
                     void globalThis.__tokenMonitorDeliverMainUsage({
@@ -959,7 +1150,7 @@ function createWrappedFetch(original, isMainWindow) {
             });
         }
 
-        if (record) {
+        if (record && freshResponse) {
             try {
                 collectResponse(response, ({ text, usage }) => {
                     record.responseText = text;
