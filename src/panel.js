@@ -932,20 +932,6 @@ function bindSettingsInputs() {
     bgColorInput.addEventListener('input', previewTheme);
     opacityInput.addEventListener('input', previewTheme);
 
-    // Dropping the backdrop blur for the duration of the interaction keeps the
-    // slider responsive; it is restored immediately afterwards.
-    const panel = document.getElementById(PANEL_ID);
-    const endThemeDrag = () => panel?.classList.remove('tm-theme-dragging');
-    for (const input of [fontColorInput, bgColorInput, opacityInput]) {
-        input.addEventListener('pointerdown', () => panel?.classList.add('tm-theme-dragging'));
-        input.addEventListener('pointerup', endThemeDrag);
-        input.addEventListener('pointercancel', endThemeDrag);
-        input.addEventListener('blur', endThemeDrag);
-    }
-    // the pointer may be released outside the slider, so also listen globally
-    window.addEventListener('pointerup', endThemeDrag);
-    window.addEventListener('pointercancel', endThemeDrag);
-
     // The form is only a draft: nothing is stored or applied until 保存设置
     // is pressed, which also re-prices every request with the new models/rate.
     combos = [modelInput, plotModelInput, fillModelInput].map(input => attachModelCombo(input));

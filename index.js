@@ -2752,16 +2752,6 @@ function bindSettingsInputs() {
   fontColorInput.addEventListener("input", previewTheme);
   bgColorInput.addEventListener("input", previewTheme);
   opacityInput.addEventListener("input", previewTheme);
-  const panel = document.getElementById(PANEL_ID);
-  const endThemeDrag = () => panel?.classList.remove("tm-theme-dragging");
-  for (const input of [fontColorInput, bgColorInput, opacityInput]) {
-    input.addEventListener("pointerdown", () => panel?.classList.add("tm-theme-dragging"));
-    input.addEventListener("pointerup", endThemeDrag);
-    input.addEventListener("pointercancel", endThemeDrag);
-    input.addEventListener("blur", endThemeDrag);
-  }
-  window.addEventListener("pointerup", endThemeDrag);
-  window.addEventListener("pointercancel", endThemeDrag);
   combos = [modelInput, plotModelInput, fillModelInput].map((input) => attachModelCombo(input));
   bindModelListEditors(settings);
   document.getElementById("tm-save-settings").addEventListener("click", handleSaveSettings);
