@@ -19,6 +19,7 @@ import { loadCached as loadPriceCatalogue } from './pricing.js';
 import { mountPanel, unmountPanel, refreshPanel } from './panel.js';
 
 let started = false;
+let appReady = false;
 let subscriptions = [];
 
 function ctx() {
@@ -57,14 +58,32 @@ let pendingMainRequest = null;
 /** Last capture, still patchable by a late-arriving usage payload. */
 let lastMainCapture = null;
 
+function isSameCaptureChat(capture) {
+    const context = ctx();
+    if (!context || !capture) {
+        return false;
+    }
+    if (capture.chatRef && context.chat !== capture.chatRef) {
+        return false;
+    }
+    if (capture.chatId !== undefined && context.chatId !== capture.chatId) {
+        return false;
+    }
+    return true;
+}
+
 function beginMainRequest(generateData) {
+    const context = ctx();
     const capture = {
         ts: Date.now(),
         counted: countRequestTokens(generateData),
         usage: null,
+        model: '',
         awaitingFetch: true,
         entry: null,
         message: null,
+        chatRef: context?.chat ?? null,
+        chatId: context?.chatId,
     };
     pendingMainRequest = capture;
     lastMainCapture = capture;
@@ -93,8 +112,13 @@ function claimMainFetch() {
 /** Called by the fetch interceptor with the response's `usage` (if any). */
 async function deliverMainUsage({ usage, model, request } = {}) {
     const capture = lastMainCapture;
-    if (!capture) {
+    if (!capture || !isSameCaptureChat(capture)) {
         return;
+    }
+
+    const capturedModel = typeof model === 'string' ? model.trim() : '';
+    if (capturedModel && !capture.model) {
+        capture.model = capturedModel;
     }
 
     // Count the payload that actually went over the wire. `generate_data.prompt`
@@ -106,12 +130,24 @@ async function deliverMainUsage({ usage, model, request } = {}) {
 
     const tokens = extractUsageTokens(usage);
     if (!tokens || (tokens.input === null && tokens.output === null)) {
-        // No API usage. Still upgrade the locally counted input from the real
-        // request body if the record was already written.
-        if (capture.wireCounted && capture.entry) {
-            const wireInput = await capture.wireCounted;
-            if (wireInput !== null && capture.entry.input !== wireInput) {
-                patchRequest(capture.entry.id, { input: wireInput });
+        // No API usage. Still upgrade the locally counted input / captured model
+        // from the real request body if the record was already written.
+        if (capture.entry) {
+            const fields = {};
+            if (capture.wireCounted) {
+                const wireInput = await capture.wireCounted;
+                if (!isSameCaptureChat(capture)) {
+                    return;
+                }
+                if (wireInput !== null && capture.entry.input !== wireInput) {
+                    fields.input = wireInput;
+                }
+            }
+            if (!capture.entry.model && capturedModel) {
+                fields.model = capturedModel;
+            }
+            if (Object.keys(fields).length > 0) {
+                patchRequest(capture.entry.id, fields);
                 refreshPanel();
             }
         }
@@ -123,10 +159,10 @@ async function deliverMainUsage({ usage, model, request } = {}) {
         output: tokens.output,
         cachedInput: tokens.cachedInput,
         cacheWriteInput: tokens.cacheWriteInput,
-        model: typeof model === 'string' ? model : '',
+        model: capturedModel,
     };
 
-    if (capture.entry) {
+    if (capture.entry && isSameCaptureChat(capture)) {
         const fields = {
             cachedInput: tokens.cachedInput,
             cacheWriteInput: tokens.cacheWriteInput,
@@ -136,6 +172,9 @@ async function deliverMainUsage({ usage, model, request } = {}) {
         }
         if (tokens.output !== null) {
             fields.output = tokens.output;
+        }
+        if (!capture.entry.model && capturedModel) {
+            fields.model = capturedModel;
         }
         patchRequest(capture.entry.id, fields);
         if (capture.message) {
@@ -192,7 +231,7 @@ async function finalizeMainRequest({ text, model, message }, index) {
     const entry = appendRequest({
         kind: 'main',
         floor: Number.isInteger(index) ? index : null,
-        model: model || usage?.model || '',
+        model: model || usage?.model || capture.model || '',
         input,
         output,
         cachedInput,
@@ -214,7 +253,6 @@ async function onMessageSent(data) {
         return;
     }
     await updateMessageTokens(message);
-    refreshPanel();
 }
 
 async function onMessageReceived(data) {
@@ -259,9 +297,11 @@ async function onMessageSwiped(data) {
 }
 
 function onChatChanged() {
+    pendingMainRequest = null;
+    lastMainCapture = null;
     updateChatSummary();
     rescanAuxFrames();
-    refreshPanel();
+    refreshPanel({ resetPage: true });
 }
 
 function onGenerationStopped() {
@@ -288,7 +328,10 @@ function registerEvents() {
         return;
     }
 
-    subscribe(eventSource, eventTypes.APP_READY, () => mountPanel());
+    subscribe(eventSource, eventTypes.APP_READY, () => {
+        appReady = true;
+        mountPanel();
+    });
     subscribe(eventSource, eventTypes.GENERATE_AFTER_DATA, onGenerateAfterData);
     subscribe(eventSource, eventTypes.MESSAGE_SENT, onMessageSent);
     subscribe(eventSource, eventTypes.MESSAGE_RECEIVED, onMessageReceived);
@@ -308,6 +351,16 @@ function unregisterEvents() {
     subscriptions = [];
 }
 
+function isHostUiReady() {
+    if (appReady) {
+        return true;
+    }
+    if (typeof document === 'undefined') {
+        return false;
+    }
+    return Boolean(document.getElementById('extensionsMenu') || document.getElementById('chat'));
+}
+
 export function start() {
     if (started) {
         return;
@@ -317,9 +370,14 @@ export function start() {
     initTokenTracking();
     globalThis.__tokenMonitorClaimMainFetch = claimMainFetch;
     globalThis.__tokenMonitorDeliverMainUsage = deliverMainUsage;
-    installAuxFetchInterceptor();
-    void loadPriceCatalogue();
+    installAuxFetchInterceptor({ onRecordUpdated: () => refreshPanel() });
+    void loadPriceCatalogue().then(() => refreshPanel());
     registerEvents();
+
+    // If re-enabled after APP_READY already fired, mount immediately.
+    if (isHostUiReady()) {
+        mountPanel();
+    }
 }
 
 export function stop() {

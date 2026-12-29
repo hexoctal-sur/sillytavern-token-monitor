@@ -162,6 +162,7 @@ var REQUESTS_KEY = "token_monitor_requests";
 var SCHEMA_VERSION = 2;
 var SAVE_DEBOUNCE_MS = 1500;
 var AUX_CATEGORIES = ["plot", "fill", "other"];
+var VALID_KINDS = /* @__PURE__ */ new Set(["main", ...AUX_CATEGORIES]);
 var PLOT_MATCH_RETRIES = 40;
 var PLOT_MATCH_INTERVAL_MS = 1e3;
 var FILL_TEXT_MIN_LENGTH = 60;
@@ -169,6 +170,19 @@ var TEXT_MATCH_MIN_LENGTH = 20;
 var saveTimer = null;
 function ctx2() {
   return globalThis.SillyTavern?.getContext();
+}
+function isSameChat(originChat, originChatId) {
+  const context = ctx2();
+  if (!context) {
+    return false;
+  }
+  if (originChat && context.chat !== originChat) {
+    return false;
+  }
+  if (originChatId !== void 0 && context.chatId !== originChatId) {
+    return false;
+  }
+  return true;
 }
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -295,10 +309,161 @@ function appendRequest(record) {
   scheduleSave();
   return entry;
 }
-function patchRequest(id, fields) {
-  const entry = getRequestLog().find((item) => toNumber(item.id) === toNumber(id));
-  if (!entry || !fields) {
-    return null;
+function adjustCategoryTotals(category, model, deltaInput, deltaOutput, deltaCalls = 0) {
+  if (!category || typeof category !== "object") {
+    return;
+  }
+  category.calls = Math.max(0, toNumber(category.calls) + deltaCalls);
+  category.input = Math.max(0, toNumber(category.input) + deltaInput);
+  category.output = Math.max(0, toNumber(category.output) + deltaOutput);
+  const key = model || "";
+  if (key && category.byModel && category.byModel[key]) {
+    const entry = category.byModel[key];
+    entry.calls = Math.max(0, toNumber(entry.calls) + deltaCalls);
+    entry.input = Math.max(0, toNumber(entry.input) + deltaInput);
+    entry.output = Math.max(0, toNumber(entry.output) + deltaOutput);
+    if (entry.calls === 0 && entry.input === 0 && entry.output === 0) {
+      delete category.byModel[key];
+    }
+  }
+}
+function removeAuxFromSnapshot(kind, floor, model, input, output) {
+  if (!AUX_CATEGORIES.includes(kind)) {
+    return;
+  }
+  const context = ctx2();
+  const chat = context?.chat ?? [];
+  if (Number.isInteger(floor)) {
+    const message = chat[floor];
+    const existing = isTrackable(message) ? getMessageTokens(message) : null;
+    if (existing?.aux?.[kind]) {
+      adjustCategoryTotals(existing.aux[kind], model, -toNumber(input), -toNumber(output), -1);
+    }
+    return;
+  }
+  const bucket = context?.chatMetadata?.[UNATTRIBUTED_KEY];
+  if (bucket?.[kind]) {
+    adjustCategoryTotals(bucket[kind], model, -toNumber(input), -toNumber(output), -1);
+    if (typeof context.saveMetadataDebounced === "function") {
+      context.saveMetadataDebounced();
+    }
+  }
+}
+function addAuxToSnapshot(kind, floor, model, input, output) {
+  if (!AUX_CATEGORIES.includes(kind)) {
+    return;
+  }
+  const chat = ctx2()?.chat ?? [];
+  const record = { model: model || "", input: toNumber(input), output: toNumber(output) };
+  if (Number.isInteger(floor) && isTrackable(chat[floor])) {
+    addAuxToMessage(chat[floor], kind, record);
+    return;
+  }
+  addUnattributed(kind, record);
+}
+function syncFloorMainSnapshot(floor, changedFields = null) {
+  if (!Number.isInteger(floor)) {
+    return;
+  }
+  const chat = ctx2()?.chat ?? [];
+  const message = chat[floor];
+  if (!isTrackable(message)) {
+    return;
+  }
+  const existing = getMessageTokens(message);
+  if (!existing) {
+    return;
+  }
+  const log = getRequestLog();
+  let lastMain = null;
+  for (let i = log.length - 1; i >= 0; i--) {
+    if (log[i].kind === "main" && log[i].floor === floor) {
+      lastMain = log[i];
+      break;
+    }
+  }
+  if (!lastMain) {
+    return;
+  }
+  if (changedFields && lastMain !== changedFields.entry) {
+    return;
+  }
+  attach(message, buildData({
+    input: !changedFields || "input" in changedFields.fields ? lastMain.input : existing.input,
+    output: !changedFields || "output" in changedFields.fields ? lastMain.output : existing.output,
+    aux: existing.aux,
+    ts: existing.ts
+  }));
+}
+function syncSnapshotAfterPatch(entry, prev, fields) {
+  const kindChanged = prev.kind !== entry.kind;
+  const modelChanged = prev.model !== entry.model;
+  const countsChanged = "input" in fields || "output" in fields;
+  if (!kindChanged && !modelChanged && !countsChanged) {
+    return;
+  }
+  if (kindChanged) {
+    if (AUX_CATEGORIES.includes(prev.kind)) {
+      removeAuxFromSnapshot(prev.kind, prev.floor, prev.model, prev.input, prev.output);
+    }
+    if (AUX_CATEGORIES.includes(entry.kind)) {
+      addAuxToSnapshot(entry.kind, entry.floor, entry.model, entry.input, entry.output);
+    }
+    if (prev.kind === "main" || entry.kind === "main") {
+      syncFloorMainSnapshot(entry.floor);
+      if (prev.floor !== entry.floor) {
+        syncFloorMainSnapshot(prev.floor);
+      }
+    }
+    return;
+  }
+  if (entry.kind === "main") {
+    if (countsChanged) {
+      syncFloorMainSnapshot(entry.floor, { entry, fields });
+    }
+    return;
+  }
+  if (!AUX_CATEGORIES.includes(entry.kind)) {
+    return;
+  }
+  if (modelChanged) {
+    removeAuxFromSnapshot(prev.kind, prev.floor, prev.model, prev.input, prev.output);
+    addAuxToSnapshot(entry.kind, entry.floor, entry.model, entry.input, entry.output);
+    return;
+  }
+  const deltaInput = toNumber(entry.input) - toNumber(prev.input);
+  const deltaOutput = toNumber(entry.output) - toNumber(prev.output);
+  if (deltaInput === 0 && deltaOutput === 0) {
+    return;
+  }
+  const context = ctx2();
+  const chat = context?.chat ?? [];
+  if (Number.isInteger(entry.floor)) {
+    const message = chat[entry.floor];
+    const existing = isTrackable(message) ? getMessageTokens(message) : null;
+    if (existing?.aux?.[entry.kind]) {
+      adjustCategoryTotals(existing.aux[entry.kind], prev.model, deltaInput, deltaOutput);
+    }
+    return;
+  }
+  const bucket = context?.chatMetadata?.[UNATTRIBUTED_KEY];
+  if (bucket?.[entry.kind]) {
+    adjustCategoryTotals(bucket[entry.kind], prev.model, deltaInput, deltaOutput);
+    if (typeof context.saveMetadataDebounced === "function") {
+      context.saveMetadataDebounced();
+    }
+  }
+}
+function applyPatchToEntry(entry, fields) {
+  const prev = {
+    kind: entry.kind,
+    floor: entry.floor,
+    input: entry.input,
+    output: entry.output,
+    model: entry.model
+  };
+  if ("kind" in fields && VALID_KINDS.has(fields.kind)) {
+    entry.kind = fields.kind;
   }
   if ("floor" in fields) {
     entry.floor = Number.isInteger(fields.floor) ? fields.floor : null;
@@ -318,8 +483,54 @@ function patchRequest(id, fields) {
   if ("model" in fields && typeof fields.model === "string") {
     entry.model = fields.model;
   }
+  syncSnapshotAfterPatch(entry, prev, fields);
+  return entry;
+}
+function patchRequest(id, fields) {
+  const entry = getRequestLog().find((item) => toNumber(item.id) === toNumber(id));
+  if (!entry || !fields) {
+    return null;
+  }
+  applyPatchToEntry(entry, fields);
   scheduleSave();
   return entry;
+}
+function patchRequestsBatch(updates) {
+  if (!Array.isArray(updates) || updates.length === 0) {
+    return 0;
+  }
+  const byId = /* @__PURE__ */ new Map();
+  for (const item of getRequestLog()) {
+    byId.set(toNumber(item.id), item);
+  }
+  let changed = 0;
+  for (const update of updates) {
+    const entry = byId.get(toNumber(update?.id));
+    if (!entry || !update?.fields) {
+      continue;
+    }
+    applyPatchToEntry(entry, update.fields);
+    changed += 1;
+  }
+  if (changed > 0) {
+    scheduleSave();
+  }
+  return changed;
+}
+function deleteRequest(id) {
+  const log = getRequestLog();
+  const index = log.findIndex((item) => toNumber(item.id) === toNumber(id));
+  if (index === -1) {
+    return false;
+  }
+  const [removed] = log.splice(index, 1);
+  if (AUX_CATEGORIES.includes(removed.kind)) {
+    removeAuxFromSnapshot(removed.kind, removed.floor, removed.model, removed.input, removed.output);
+  } else if (removed.kind === "main" && Number.isInteger(removed.floor)) {
+    syncFloorMainSnapshot(removed.floor);
+  }
+  scheduleSave();
+  return true;
 }
 function computeRequestSummary() {
   const main = { calls: 0, input: 0, output: 0, unknownInput: false };
@@ -366,12 +577,15 @@ async function updateMessageTokens(message, { input, output } = {}) {
 async function recomputeChat() {
   const context = ctx2();
   const chat = context?.chat ?? [];
-  for (const message of chat) {
+  const ownByFloor = /* @__PURE__ */ new Map();
+  for (let i = 0; i < chat.length; i++) {
+    const message = chat[i];
     if (!isTrackable(message)) {
       continue;
     }
     const existing = getMessageTokens(message) ?? {};
-    const own = await countTextAsync(ownTextOf(message));
+    const own = await countTokensCached(ownTextOf(message));
+    ownByFloor.set(i, own);
     const isUser = message.is_user === true;
     const input = isUser ? own : existing.input ?? null;
     const output = isUser ? 0 : own;
@@ -384,12 +598,8 @@ async function recomputeChat() {
     }
   }
   for (const [floor, entry] of lastMainByFloor) {
-    const message = chat[floor];
-    if (!isTrackable(message)) {
-      continue;
-    }
-    const own = await countTextAsync(ownTextOf(message));
-    if (own !== null) {
+    const own = ownByFloor.get(floor);
+    if (own !== null && own !== void 0) {
       entry.output = own;
     }
   }
@@ -453,23 +663,32 @@ function findFillFloor(requestTexts) {
   if (quoted.length === 0) {
     return null;
   }
-  const plotBlocks = [];
+  const uniquePlotBlocks = /* @__PURE__ */ new Set();
   for (const message of chat) {
     if (!message) {
       continue;
     }
     if (typeof message.qrf_plot === "string" && message.qrf_plot.length >= TEXT_MATCH_MIN_LENGTH) {
-      plotBlocks.push(message.qrf_plot);
+      uniquePlotBlocks.add(message.qrf_plot);
     }
     if (message.qrf_plot_tasks && typeof message.qrf_plot_tasks === "object") {
       for (const value of Object.values(message.qrf_plot_tasks)) {
         if (typeof value === "string" && value.length >= TEXT_MATCH_MIN_LENGTH) {
-          plotBlocks.push(value);
+          uniquePlotBlocks.add(value);
         }
       }
     }
   }
-  const withoutPlot = plotBlocks.length ? quoted.map((text) => plotBlocks.reduce((out, block) => out.split(block).join(""), text)) : quoted;
+  const plotBlocks = [...uniquePlotBlocks];
+  const withoutPlot = plotBlocks.length ? quoted.map((text) => {
+    let out = text;
+    for (const block of plotBlocks) {
+      if (block.length <= out.length && out.includes(block)) {
+        out = out.split(block).join("");
+      }
+    }
+    return out;
+  }) : quoted;
   for (let i = chat.length - 1; i >= 0; i--) {
     const message = chat[i];
     if (!message || message.is_system === true || message.is_user === true) {
@@ -548,6 +767,8 @@ function addUnattributed(category, record) {
   }
 }
 async function recordPlotUsage(record) {
+  const originChat = ctx2()?.chat ?? null;
+  const originChatId = ctx2()?.chatId;
   const findMatch = () => {
     const minIndex = indexOfMessage(findTriggerUserMessage()) ?? 0;
     return findPlotMessage(record.responseText, minIndex);
@@ -556,8 +777,14 @@ async function recordPlotUsage(record) {
   if (!target && record.responseText) {
     for (let attempt = 0; attempt < PLOT_MATCH_RETRIES && !target; attempt++) {
       await delay(PLOT_MATCH_INTERVAL_MS);
+      if (!isSameChat(originChat, originChatId)) {
+        return;
+      }
       target = findMatch();
     }
+  }
+  if (!isSameChat(originChat, originChatId)) {
+    return;
   }
   if (!target) {
     target = findTriggerUserMessage();
@@ -654,7 +881,10 @@ function clearAllTokenData() {
 }
 
 // src/interceptor.js
-var GENERATE_PATH = "/api/backends/chat-completions/generate";
+var GENERATE_PATHS = Object.freeze([
+  "/api/backends/chat-completions/generate",
+  "/api/backends/text-completions/generate"
+]);
 var FILL_WINDOW_TTL_MS = 12e4;
 var PLOT_WINDOW_TTL_MS = 18e4;
 var AUTOCARD_RETRY_INTERVAL_MS = 5e3;
@@ -687,6 +917,7 @@ var ACU_PLOT_MARKERS = Object.freeze([
 var classification = { mode: "auto", plotMarkers: [], fillMarkers: [] };
 var observer = { instance: null };
 var patchedWindows = /* @__PURE__ */ new Map();
+var absorbedWindows = /* @__PURE__ */ new Set();
 var WATCHDOG_INTERVAL_MS = 4e3;
 var watchdogTimer = null;
 var plotWindowOpen = false;
@@ -698,6 +929,7 @@ var autoCardCallback = null;
 var autoCardRetryTimer = null;
 var autoCardRetryCount = 0;
 var seq = 0;
+var onRecordUpdatedCallback = null;
 function ctx3() {
   return globalThis.SillyTavern?.getContext();
 }
@@ -932,6 +1164,7 @@ function patchWindow(win, isMainWindow = false) {
   }
   const current = win.fetch;
   if (chainHasOurWrapper(current)) {
+    absorbedWindows.delete(win);
     patchedWindows.set(win, current);
     win.__tokenMonitorAuxHooked = true;
     win.__tokenMonitorAuxWrapper = current;
@@ -949,6 +1182,7 @@ function patchWindow(win, isMainWindow = false) {
     return;
   }
   if (!isWrapperLive(win, wrapper)) {
+    absorbedWindows.add(win);
     try {
       win.__tokenMonitorAuxHooked = true;
       win.__tokenMonitorAuxWrapper = null;
@@ -957,6 +1191,7 @@ function patchWindow(win, isMainWindow = false) {
     }
     return;
   }
+  absorbedWindows.delete(win);
   patchedWindows.set(win, current);
   win.__tokenMonitorAuxHooked = true;
   win.__tokenMonitorAuxWrapper = wrapper;
@@ -975,6 +1210,15 @@ function pruneClosedWindows() {
       patchedWindows.delete(win);
     }
   }
+  for (const win of [...absorbedWindows]) {
+    try {
+      if (win.closed) {
+        absorbedWindows.delete(win);
+      }
+    } catch {
+      absorbedWindows.delete(win);
+    }
+  }
 }
 function scanIframes() {
   if (typeof document === "undefined") {
@@ -991,7 +1235,7 @@ function isGenerateUrl(url) {
     return false;
   }
   const path = url.split("?")[0].split("#")[0];
-  return path.endsWith(GENERATE_PATH);
+  return GENERATE_PATHS.some((suffix) => path.endsWith(suffix));
 }
 function isDirectGenerateUrl(url) {
   if (typeof url !== "string" || !url) {
@@ -1105,6 +1349,7 @@ function isWrapperLive(win, wrapper) {
 }
 function deactivateWindow(win) {
   patchedWindows.delete(win);
+  absorbedWindows.delete(win);
   try {
     delete win.__tokenMonitorAuxHooked;
     delete win.__tokenMonitorAuxWrapper;
@@ -1354,7 +1599,10 @@ function mergeUsage(previous, next) {
   }
   return merged;
 }
-function parseResponseBody(raw) {
+function payloadMayContainUsage(payload) {
+  return payload.includes('"usage"') || payload.includes('"usageMetadata"') || payload.includes('"message_start"') || payload.includes('"message_delta"');
+}
+function parseResponseBody(raw, { usageOnly = false } = {}) {
   const source = typeof raw === "string" ? raw : "";
   const state = { text: "", usage: null };
   if (!source.trim()) {
@@ -1383,6 +1631,9 @@ function parseResponseBody(raw) {
     if (!payload || payload === "[DONE]" || payload === "DONE") {
       continue;
     }
+    if (usageOnly && !payloadMayContainUsage(payload)) {
+      continue;
+    }
     const chunk = tryParseJson(payload);
     if (chunk) {
       absorbChunk(state, chunk);
@@ -1390,7 +1641,7 @@ function parseResponseBody(raw) {
   }
   return state;
 }
-function collectResponse(response, onDone) {
+function collectResponse(response, onDone, options) {
   let clone;
   try {
     clone = response.clone();
@@ -1398,7 +1649,10 @@ function collectResponse(response, onDone) {
     onDone({ text: "", usage: null });
     return;
   }
-  void clone.text().then((raw) => onDone(parseResponseBody(raw))).catch(() => onDone({ text: "", usage: null }));
+  void clone.text().then((raw) => onDone(parseResponseBody(raw, options))).catch(() => onDone({ text: "", usage: null }));
+}
+function isFailedResponse(response) {
+  return response?.ok === false || typeof response?.status === "number" && response.status >= 400;
 }
 function createWrappedFetch(original, isMainWindow) {
   return async function tokenMonitorFetch(input, init) {
@@ -1411,6 +1665,10 @@ function createWrappedFetch(original, isMainWindow) {
       return original(input);
     }
     const url = typeof input === "string" ? input : input?.url ?? "";
+    const database = isDatabaseRequest(init) || isDatabaseRequest(rawInput);
+    if (!isGenerateUrl(url) && !(database && isDirectGenerateUrl(url))) {
+      return original(input, init);
+    }
     const rawBody = init?.body ?? (input && typeof input === "object" ? input.body : null);
     let body = null;
     try {
@@ -1420,10 +1678,9 @@ function createWrappedFetch(original, isMainWindow) {
     } catch {
       body = null;
     }
-    const database = isDatabaseRequest(init);
     const storyLike = isStoryBodyType(body);
     const databaseAux = isMainWindow && database && !storyLike;
-    const interceptable = (isGenerateUrl(url) || database && isDirectGenerateUrl(url)) && looksLikeGenerationBody(body);
+    const interceptable = looksLikeGenerationBody(body);
     const signature = interceptable ? [
       url,
       typeof body?.model === "string" ? body.model : "",
@@ -1450,9 +1707,14 @@ function createWrappedFetch(original, isMainWindow) {
       responseText: "",
       usage: null,
       categoryHint: classifyAtRequest(body, { database }),
-      chatLenAt: getChatLength()
+      chatLenAt: getChatLength(),
+      originChat: ctx3()?.chat ?? null,
+      originChatId: ctx3()?.chatId
     } : null;
     const response = await original(input, init);
+    if (isFailedResponse(response)) {
+      return response;
+    }
     const needsDelivery = Boolean(mainCapture || record);
     const freshResponse = needsDelivery ? claimResponseOnce(response) : true;
     if (mainCapture && freshResponse) {
@@ -1465,7 +1727,7 @@ function createWrappedFetch(original, isMainWindow) {
             request: mainCapture.request
           });
         }
-      });
+      }, { usageOnly: true });
     }
     if (record && freshResponse) {
       try {
@@ -1486,6 +1748,19 @@ function ingest(record) {
     void globalThis.__tokenMonitorIngest(record);
   }
 }
+function isSameOriginChat(record) {
+  const context = ctx3();
+  if (!context) {
+    return false;
+  }
+  if (record.originChat && context.chat !== record.originChat) {
+    return false;
+  }
+  if (record.originChatId !== void 0 && context.chatId !== record.originChatId) {
+    return false;
+  }
+  return true;
+}
 async function handleIngest(record) {
   try {
     const usage = extractUsageTokens(record.usage);
@@ -1493,6 +1768,9 @@ async function handleIngest(record) {
     const output = usage && usage.output !== null ? usage.output : await countTokensCached(record.responseText ?? "");
     const cachedInput = usage?.cachedInput ?? 0;
     const cacheWriteInput = usage?.cacheWriteInput ?? 0;
+    if (!isSameOriginChat(record)) {
+      return;
+    }
     const category = resolveCategory(record);
     const entry = appendRequest({
       kind: category,
@@ -1504,6 +1782,7 @@ async function handleIngest(record) {
       cacheWriteInput,
       ts: record.ts
     });
+    onRecordUpdatedCallback?.();
     await recordAuxUsage({
       category,
       logId: entry?.id,
@@ -1515,18 +1794,47 @@ async function handleIngest(record) {
       requestTexts: record.requestTexts,
       ts: record.ts
     });
+    onRecordUpdatedCallback?.();
   } catch (error) {
     console.error("[TokenMonitor] aux ingest failed:", error);
   }
 }
-function installAuxFetchInterceptor() {
+function hasAddedIframe(mutations) {
+  if (!Array.isArray(mutations)) {
+    return true;
+  }
+  for (const mutation of mutations) {
+    const added = mutation?.addedNodes;
+    if (!added || added.length === 0) {
+      continue;
+    }
+    for (const node of added) {
+      if (!node || node.nodeType !== 1) {
+        continue;
+      }
+      if (node.tagName === "IFRAME") {
+        return true;
+      }
+      if (node.childElementCount > 0 && typeof node.querySelector === "function" && node.querySelector("iframe")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+function installAuxFetchInterceptor({ onRecordUpdated } = {}) {
+  onRecordUpdatedCallback = typeof onRecordUpdated === "function" ? onRecordUpdated : null;
   globalThis.__tokenMonitorIngest = handleIngest;
   installClassifierEvents();
   scheduleAutoCardRetry();
   patchWindow(window, true);
   scanIframes();
   if (!observer.instance && typeof MutationObserver === "function" && typeof document !== "undefined") {
-    observer.instance = new MutationObserver(() => scanIframes());
+    observer.instance = new MutationObserver((mutations) => {
+      if (hasAddedIframe(mutations)) {
+        scanIframes();
+      }
+    });
     observer.instance.observe(document.documentElement, { childList: true, subtree: true });
   }
   if (!watchdogTimer) {
@@ -1534,6 +1842,7 @@ function installAuxFetchInterceptor() {
   }
 }
 function uninstallAuxFetchInterceptor() {
+  onRecordUpdatedCallback = null;
   for (const [win, original] of patchedWindows) {
     try {
       const wrapper = win.__tokenMonitorAuxWrapper;
@@ -1542,10 +1851,20 @@ function uninstallAuxFetchInterceptor() {
       }
       delete win.__tokenMonitorAuxHooked;
       delete win.__tokenMonitorAuxWrapper;
+      delete win.__tokenMonitorAbsorbedFetch;
     } catch {
     }
   }
   patchedWindows.clear();
+  for (const win of absorbedWindows) {
+    try {
+      delete win.__tokenMonitorAuxHooked;
+      delete win.__tokenMonitorAuxWrapper;
+      delete win.__tokenMonitorAbsorbedFetch;
+    } catch {
+    }
+  }
+  absorbedWindows.clear();
   observer.instance?.disconnect();
   observer.instance = null;
   if (watchdogTimer) {
@@ -1589,8 +1908,11 @@ var PRICE_URLS = [
 var MIN_FUZZY_LENGTH = 6;
 var MIN_VALID_ENTRIES = 3;
 var SEARCH_RESULT_LIMIT = 40;
+var RESOLVE_CACHE_MAX = 2e3;
 var byKey = /* @__PURE__ */ new Map();
 var byTail = /* @__PURE__ */ new Map();
+var searchIndex = [];
+var resolveCache = /* @__PURE__ */ new Map();
 var meta = { count: 0, updatedAt: null };
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -1611,21 +1933,37 @@ function openDb() {
 }
 async function idbGet(key) {
   const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readonly");
-    const request = tx.objectStore(STORE_NAME).get(key);
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const request = tx.objectStore(STORE_NAME).get(key);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+    });
+  } finally {
+    try {
+      db.close();
+    } catch {
+    }
+  }
 }
 async function idbSet(key, value) {
   const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    tx.objectStore(STORE_NAME).put(value, key);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.objectStore(STORE_NAME).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+    });
+  } finally {
+    try {
+      db.close();
+    } catch {
+    }
+  }
 }
 function isValidPriceData(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
@@ -1649,6 +1987,8 @@ function isValidPriceData(data) {
 function setCatalogue(data, updatedAt) {
   byKey = /* @__PURE__ */ new Map();
   byTail = /* @__PURE__ */ new Map();
+  searchIndex = [];
+  resolveCache.clear();
   for (const [key, value] of Object.entries(data ?? {})) {
     if (!value || typeof value !== "object") {
       continue;
@@ -1668,10 +2008,14 @@ function setCatalogue(data, updatedAt) {
       cacheWriteCost: Number.isFinite(cacheWriteCost) ? cacheWriteCost : null
     };
     const lowerKey = key.toLowerCase();
+    const isNew = !byKey.has(lowerKey);
     byKey.set(lowerKey, entry);
-    const tail = lowerKey.split("/").pop();
+    const tail = lowerKey.split("/").pop() || lowerKey;
     if (tail && !byTail.has(tail)) {
       byTail.set(tail, entry);
+    }
+    if (isNew) {
+      searchIndex.push({ key: lowerKey, tail, length: lowerKey.length });
     }
   }
   meta = { count: byKey.size, updatedAt: updatedAt ?? null };
@@ -1679,30 +2023,75 @@ function setCatalogue(data, updatedAt) {
 function getPriceMeta() {
   return { ...meta };
 }
-function searchModels(query, limit = SEARCH_RESULT_LIMIT) {
+function searchModels(query, limit = SEARCH_RESULT_LIMIT, extraModels = []) {
   const needle = String(query ?? "").trim().toLowerCase();
-  if (!byKey.size) {
+  const extras = [];
+  const seenExtra = /* @__PURE__ */ new Set();
+  if (Array.isArray(extraModels)) {
+    for (const raw of extraModels) {
+      const name = String(raw ?? "").trim();
+      const lower = name.toLowerCase();
+      if (!lower || seenExtra.has(lower)) {
+        continue;
+      }
+      seenExtra.add(lower);
+      const tail = lower.split("/").pop() || lower;
+      extras.push({ label: name, lower, tail, length: lower.length });
+    }
+  }
+  if (!searchIndex.length && !extras.length) {
     return [];
   }
   if (!needle) {
-    return [...byKey.keys()].slice(0, limit);
+    const out = [];
+    for (const item of extras) {
+      out.push(item.label);
+      if (out.length >= limit) {
+        return out;
+      }
+    }
+    for (const item of searchIndex) {
+      if (seenExtra.has(item.key)) {
+        continue;
+      }
+      out.push(item.key);
+      if (out.length >= limit) {
+        break;
+      }
+    }
+    return out;
   }
   const matches = [];
-  for (const key of byKey.keys()) {
-    const index = key.indexOf(needle);
+  for (const item of extras) {
+    const index = item.lower.indexOf(needle);
     if (index === -1) {
       continue;
     }
-    const tail = key.split("/").pop();
-    const isTailHit = tail?.includes(needle) ?? false;
     matches.push({
-      key,
-      tailHit: isTailHit ? 0 : 1,
+      key: item.label,
+      priority: 0,
+      tailHit: item.tail.includes(needle) ? 0 : 1,
       position: index,
-      length: key.length
+      length: item.length
     });
   }
-  matches.sort((a, b) => a.tailHit - b.tailHit || a.position - b.position || a.length - b.length || a.key.localeCompare(b.key));
+  for (const item of searchIndex) {
+    if (seenExtra.has(item.key)) {
+      continue;
+    }
+    const index = item.key.indexOf(needle);
+    if (index === -1) {
+      continue;
+    }
+    matches.push({
+      key: item.key,
+      priority: 1,
+      tailHit: item.tail.includes(needle) ? 0 : 1,
+      position: index,
+      length: item.length
+    });
+  }
+  matches.sort((a, b) => a.priority - b.priority || a.tailHit - b.tailHit || a.position - b.position || a.length - b.length || a.key.localeCompare(b.key));
   return matches.slice(0, limit).map((item) => item.key);
 }
 async function loadCached() {
@@ -1744,6 +2133,13 @@ async function updatePrices() {
   }
   return { ok: false, error: lastError?.message ?? "unknown error" };
 }
+function rememberResolved(query, result) {
+  if (resolveCache.size >= RESOLVE_CACHE_MAX) {
+    resolveCache.clear();
+  }
+  resolveCache.set(query, result);
+  return result;
+}
 function resolvePrice(model) {
   if (!byKey.size || !model) {
     return { found: false };
@@ -1752,12 +2148,16 @@ function resolvePrice(model) {
   if (!query) {
     return { found: false };
   }
+  const cached = resolveCache.get(query);
+  if (cached !== void 0) {
+    return cached;
+  }
   if (byKey.has(query)) {
-    return { found: true, fuzzy: false, ...byKey.get(query) };
+    return rememberResolved(query, { found: true, fuzzy: false, ...byKey.get(query) });
   }
   const tail = query.split("/").pop();
   if (tail && byTail.has(tail)) {
-    return { found: true, fuzzy: false, ...byTail.get(tail) };
+    return rememberResolved(query, { found: true, fuzzy: false, ...byTail.get(tail) });
   }
   let best = null;
   for (const [key, entry] of byKey) {
@@ -1771,9 +2171,9 @@ function resolvePrice(model) {
     }
   }
   if (best) {
-    return { found: true, fuzzy: true, ...best };
+    return rememberResolved(query, { found: true, fuzzy: true, ...best });
   }
-  return { found: false };
+  return rememberResolved(query, { found: false });
 }
 function computeCostFromPrice({ input, output, cachedInput = 0, cacheWriteInput = 0, price, rate = 1 }) {
   const toCount = (value) => {
@@ -1851,7 +2251,7 @@ var MAX_OPTIONS = 40;
 var MAX_OPTION_HEIGHT = 220;
 var seq2 = 0;
 function escapeHtml(value) {
-  return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function createList() {
   const list = document.createElement("div");
@@ -1900,7 +2300,7 @@ function isInputVisible(input) {
   }
   return true;
 }
-function attachModelCombo(input, { onCommit } = {}) {
+function attachModelCombo(input, { onCommit, getExtraModels } = {}) {
   const list = createList();
   let matches = [];
   let activeIndex = -1;
@@ -1938,7 +2338,8 @@ function attachModelCombo(input, { onCommit } = {}) {
     onCommit?.(value.trim());
   }
   function refresh() {
-    matches = searchModels(input.value).slice(0, MAX_OPTIONS);
+    const extras = typeof getExtraModels === "function" ? getExtraModels() : [];
+    matches = searchModels(input.value, MAX_OPTIONS, extras);
     activeIndex = matches.length ? 0 : -1;
     renderOptions(list, matches, activeIndex);
     open();
@@ -1953,14 +2354,20 @@ function attachModelCombo(input, { onCommit } = {}) {
     if (matches.length === 0) {
       return;
     }
+    const prevIndex = activeIndex;
     activeIndex = (activeIndex + step + matches.length) % matches.length;
+    const options = list.children;
+    if (options && options.length === matches.length) {
+      options[prevIndex]?.classList?.remove("tm-active");
+      const nextEl = options[activeIndex];
+      nextEl?.classList?.add("tm-active");
+      nextEl?.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
     renderOptions(list, matches, activeIndex);
     list.querySelector(".tm-active")?.scrollIntoView({ block: "nearest" });
   }
-  input.addEventListener("input", refresh);
-  input.addEventListener("focus", refresh);
-  input.addEventListener("click", refresh);
-  input.addEventListener("keydown", (event) => {
+  const onKeyDown = (event) => {
     if (event.key === "ArrowDown") {
       event.preventDefault();
       move(1);
@@ -1974,24 +2381,37 @@ function attachModelCombo(input, { onCommit } = {}) {
         selectActive();
       }
     } else if (event.key === "Escape") {
-      close();
+      if (isOpen) {
+        event.stopPropagation();
+        close();
+      }
     }
-  });
-  list.addEventListener("mousedown", (event) => {
+  };
+  const onListMouseDown = (event) => {
     const option = event.target.closest(".tm-combo-option");
     if (!option) {
       return;
     }
     event.preventDefault();
     commit(option.dataset.model);
-  });
+  };
+  input.addEventListener("input", refresh);
+  input.addEventListener("focus", refresh);
+  input.addEventListener("click", refresh);
+  input.addEventListener("keydown", onKeyDown);
+  list.addEventListener("mousedown", onListMouseDown);
   input.addEventListener("blur", close);
   window.addEventListener("resize", onWindowChange);
-  window.addEventListener("scroll", onWindowChange, true);
+  window.addEventListener("scroll", onWindowChange, { capture: true, passive: true });
   function destroy() {
     close();
+    input.removeEventListener("input", refresh);
+    input.removeEventListener("focus", refresh);
+    input.removeEventListener("click", refresh);
+    input.removeEventListener("keydown", onKeyDown);
+    input.removeEventListener("blur", close);
     window.removeEventListener("resize", onWindowChange);
-    window.removeEventListener("scroll", onWindowChange, true);
+    window.removeEventListener("scroll", onWindowChange, { capture: true });
     list.remove();
   }
   return { close, refresh, destroy };
@@ -2003,6 +2423,9 @@ var PANEL_ID = "token_monitor_panel";
 var MENU_ID = "token_monitor_menu_entry";
 var FAB_ID = "token_monitor_fab";
 var MARKER_STORAGE_KEY = "token_monitor_markers";
+var LAYOUT_STORAGE_KEY = "token_monitor_layout_v1";
+var VIEWPORT_MARGIN = 8;
+var DEFAULT_PANEL_WIDTH = 440;
 var KIND_META = {
   main: { label: "主生成", emoji: "🎯", short: "主" },
   plot: { label: "剧情推进", emoji: "📖", short: "剧情" },
@@ -2011,6 +2434,7 @@ var KIND_META = {
 };
 var KIND_ORDER = ["main", "plot", "fill", "other"];
 var CLEAR_PHRASE = "清空";
+var REQUEST_PAGE_SIZE = 80;
 var DEFAULT_FONT_COLOR = "#eaeaea";
 var DEFAULT_BG_COLOR = "#20233a";
 var DEFAULT_BG_OPACITY = 82;
@@ -2035,6 +2459,91 @@ var defaultSettings = Object.freeze({
 var AUX_MODEL_SETTINGS = { plot: "plotModel", fill: "fillModel", other: "fillModel" };
 var bound = false;
 var combos = [];
+var redirectCombos = [];
+var windowCleanup = [];
+var registeredSlashCommand = null;
+var visibleRequestLimit = REQUEST_PAGE_SIZE;
+var settingsDirty = false;
+var editingRequestId = null;
+var panelDirty = false;
+var latestEntriesById = /* @__PURE__ */ new Map();
+function addWindowListener(type, handler, options) {
+  window.addEventListener(type, handler, options);
+  windowCleanup.push(() => window.removeEventListener(type, handler, options));
+}
+function clearWindowListeners() {
+  for (const remove of windowCleanup) {
+    remove();
+  }
+  windowCleanup = [];
+}
+function destroyRedirectCombos() {
+  for (const combo of redirectCombos) {
+    combo.destroy();
+  }
+  redirectCombos = [];
+}
+function destroyCombos() {
+  for (const combo of combos) {
+    combo.destroy();
+  }
+  combos = [];
+  destroyRedirectCombos();
+}
+function registerSlashCommand() {
+  if (registeredSlashCommand) {
+    return;
+  }
+  const context = ctx4();
+  const parser = context?.SlashCommandParser;
+  const SlashCommand = context?.SlashCommand;
+  const callback = (_args, value) => {
+    if (!bound) {
+      return "";
+    }
+    const arg = String(value ?? "").trim().toLowerCase();
+    if (arg === "reset") {
+      resetPanelLayout();
+      setPanelVisible(true);
+      return "";
+    }
+    togglePanel();
+    return "";
+  };
+  const helpString = "打开或隐藏 Token 统计悬浮面板（传入 reset 可重置窗口位置与大小）";
+  if (parser && typeof parser.addCommandObject === "function" && typeof SlashCommand?.fromProps === "function") {
+    try {
+      const command = SlashCommand.fromProps({
+        name: "tokenmonitor",
+        callback,
+        helpString
+      });
+      parser.addCommandObject(command);
+      registeredSlashCommand = command;
+      return;
+    } catch (error) {
+      console.warn("[TokenMonitor] SlashCommandParser registration failed:", error);
+    }
+  }
+  if (typeof context?.registerSlashCommand === "function") {
+    try {
+      context.registerSlashCommand("tokenmonitor", callback, [], helpString, true, true);
+      registeredSlashCommand = "legacy";
+    } catch (error) {
+      console.warn("[TokenMonitor] registerSlashCommand failed:", error);
+    }
+  }
+}
+function unregisterSlashCommand() {
+  if (!registeredSlashCommand) {
+    return;
+  }
+  const parser = ctx4()?.SlashCommandParser;
+  if (registeredSlashCommand !== "legacy" && parser?.commands?.tokenmonitor === registeredSlashCommand) {
+    delete parser.commands.tokenmonitor;
+  }
+  registeredSlashCommand = null;
+}
 function ctx4() {
   return globalThis.SillyTavern?.getContext();
 }
@@ -2058,6 +2567,37 @@ function saveSettings() {
   const context = ctx4();
   if (typeof context?.saveSettingsDebounced === "function") {
     context.saveSettingsDebounced();
+  }
+}
+function loadDeviceLayout() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(LAYOUT_STORAGE_KEY));
+    if (parsed && typeof parsed === "object") {
+      return {
+        position: parsed.position && typeof parsed.position === "object" ? parsed.position : null,
+        size: parsed.size && typeof parsed.size === "object" ? parsed.size : null
+      };
+    }
+  } catch {
+  }
+  return { position: null, size: null };
+}
+function saveDeviceLayout(partial) {
+  try {
+    const current = loadDeviceLayout();
+    const next = {
+      position: partial.position !== void 0 ? partial.position : current.position,
+      size: partial.size !== void 0 ? partial.size : current.size
+    };
+    localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(next));
+  } catch (error) {
+    console.warn("[TokenMonitor] cannot save device layout:", error);
+  }
+}
+function clearDeviceLayout() {
+  try {
+    localStorage.removeItem(LAYOUT_STORAGE_KEY);
+  } catch {
   }
 }
 function loadMarkers() {
@@ -2169,7 +2709,7 @@ function configuredModelFor(kind, settings) {
   }
   return String(settings[AUX_MODEL_SETTINGS[kind]] ?? "").trim();
 }
-function recordCost(entry, rate, settings) {
+function recordCost(entry, rate, settings, autoModel = null) {
   const usage = {
     input: entry.input ?? 0,
     output: entry.output ?? 0,
@@ -2185,7 +2725,7 @@ function recordCost(entry, rate, settings) {
   if (entry.model && entry.model !== configured) {
     candidates.push({ model: entry.model, source: "captured" });
   }
-  const auto = entry.kind === "main" ? detectCurrentModel().trim() : "";
+  const auto = entry.kind === "main" ? autoModel !== null ? autoModel : detectCurrentModel().trim() : "";
   if (auto && auto !== configured && auto !== entry.model) {
     candidates.push({ model: auto, source: "auto" });
   }
@@ -2214,14 +2754,22 @@ function recordCost(entry, rate, settings) {
   }
   return { found: false, cost: null, source: null, pricingModel: "", redirectedFrom: null, price: null };
 }
-function sumRecordsCost(entries, rate, settings) {
+function priceAllEntries(entries, rate, settings) {
+  const autoModel = detectCurrentModel().trim();
+  const map = /* @__PURE__ */ new Map();
+  for (const entry of entries) {
+    map.set(entry.id, recordCost(entry, rate, settings, autoModel));
+  }
+  return map;
+}
+function sumRecordsCost(entries, pricedById) {
   let cost = 0;
   let anyFound = false;
-  let unknown = false;
+  let unknownCount = 0;
   let fallback = false;
   let fallbackModel = "";
   for (const entry of entries) {
-    const result = recordCost(entry, rate, settings);
+    const result = pricedById.get(entry.id) ?? { found: false };
     if (result.found) {
       cost += result.cost;
       anyFound = true;
@@ -2230,10 +2778,10 @@ function sumRecordsCost(entries, rate, settings) {
         fallbackModel = result.pricingModel;
       }
     } else if ((entry.input ?? 0) > 0 || (entry.output ?? 0) > 0) {
-      unknown = true;
+      unknownCount += 1;
     }
   }
-  return { cost: anyFound ? cost : null, unknown, fallback, fallbackModel };
+  return { cost: anyFound ? cost : null, unknown: unknownCount > 0, unknownCount, fallback, fallbackModel };
 }
 function addMenuEntry() {
   if (document.getElementById(MENU_ID)) {
@@ -2259,24 +2807,45 @@ function addMenuEntry() {
   fab.addEventListener("click", () => togglePanel());
   document.body.appendChild(fab);
 }
+var ICONS = Object.freeze({
+  brand: '<svg class="tm-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13V8.5M6.5 13V4.5M10.5 13V6.5M14 13V2.5"/></svg>',
+  export: '<svg class="tm-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7M5.2 5.3 8 2.5l2.8 2.8M3 10.5v2a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-2"/></svg>',
+  settings: '<svg class="tm-svg" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.76 3.76l1 1M11.24 11.24l1 1M12.24 3.76l-1 1M4.76 11.24l-1 1"/></svg>',
+  chevron: '<svg class="tm-svg tm-chevron-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.2 6.2 8 10l3.8-3.8"/></svg>',
+  close: '<svg class="tm-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.2 4.2 11.8 11.8M11.8 4.2 4.2 11.8"/></svg>',
+  edit: '<svg class="tm-svg tm-svg-xs" viewBox="0 0 16 16" aria-hidden="true"><path d="M11.2 2.6a1.5 1.5 0 0 1 2.1 2.1L5.8 12.2 2.6 13.4l1.2-3.2 7.4-7.6Z"/></svg>',
+  copy: '<svg class="tm-svg tm-svg-sm" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="7.5" height="8" rx="1.4"/><path d="M10.5 5.5V4a1.4 1.4 0 0 0-1.4-1.4H4A1.4 1.4 0 0 0 2.6 4v5.5A1.4 1.4 0 0 0 4 10.9h1.5"/></svg>',
+  json: '<svg class="tm-svg tm-svg-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.2c-1 0-1.5.6-1.5 1.6v1.8c0 .8-.5 1.4-1.2 1.4.7 0 1.2.6 1.2 1.4v1.8c0 1 .5 1.6 1.5 1.6M10.5 3.2c1 0 1.5.6 1.5 1.6v1.8c0 .8.5 1.4 1.2 1.4-.7 0-1.2.6-1.2 1.4v1.8c0 1-.5 1.6-1.5 1.6"/></svg>',
+  csv: '<svg class="tm-svg tm-svg-sm" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="1.4"/><path d="M2.5 6.5h11M2.5 10h11M6.5 6.5V13"/></svg>'
+});
 function buildPanelSkeleton() {
   const panel = document.createElement("div");
   panel.id = PANEL_ID;
   panel.classList.add("tm-hidden");
   panel.innerHTML = `
         <div class="tm-header">
-            <span class="tm-title">📊 Token 统计</span>
+            <span class="tm-title">${ICONS.brand}<span>Token 统计</span></span>
             <span class="tm-header-actions">
-                <span class="tm-icon tm-gear" id="tm-settings-toggle" title="设置">⚙️</span>
-                <span class="tm-icon tm-collapse fa-solid fa-chevron-down" title="折叠/展开"></span>
-                <span class="tm-icon tm-close fa-solid fa-xmark" title="隐藏"></span>
+                <button type="button" class="tm-icon tm-export-btn" id="tm-export-toggle" title="复制汇总 / 导出数据" aria-label="导出">${ICONS.export}</button>
+                <button type="button" class="tm-icon tm-gear" id="tm-settings-toggle" title="设置" aria-label="设置">${ICONS.settings}</button>
+                <button type="button" class="tm-icon tm-collapse" title="折叠 / 展开" aria-label="折叠">${ICONS.chevron}</button>
+                <button type="button" class="tm-icon tm-close" title="隐藏面板" aria-label="隐藏">${ICONS.close}</button>
             </span>
         </div>
+        <div class="tm-export-menu tm-hidden" id="tm-export-menu">
+            <button type="button" class="tm-export-item" data-export="markdown">${ICONS.copy}<span>复制 Markdown 汇总</span></button>
+            <button type="button" class="tm-export-item" data-export="json">${ICONS.json}<span>导出 JSON 流水</span></button>
+            <button type="button" class="tm-export-item" data-export="csv">${ICONS.csv}<span>导出 CSV 表格</span></button>
+        </div>
         <div class="tm-body">
+            <div class="tm-price-banner tm-hidden" id="tm-price-banner">
+                <span>尚未加载价格库，费用暂无法估算</span>
+                <button type="button" class="tm-banner-btn" id="tm-banner-update-prices">立即更新</button>
+            </div>
             <div class="tm-total" id="tm-total"></div>
             <div class="tm-tabbar" id="tm-tabbar">
-                <button type="button" class="tm-tab" data-tab="requests">📋 流水</button>
-                <button type="button" class="tm-tab" data-tab="summary">📊 分类</button>
+                <button type="button" class="tm-tab" data-tab="requests">流水</button>
+                <button type="button" class="tm-tab" data-tab="summary">分类</button>
             </div>
             <div class="tm-pane tm-pane-requests" id="tm-pane-requests">
                 <div class="tm-filters" id="tm-filters"></div>
@@ -2289,62 +2858,78 @@ function buildPanelSkeleton() {
         </div>
         <div class="tm-settings-page tm-hidden" id="tm-settings-page">
             <div class="tm-settings-head">
-                <span class="tm-settings-title">⚙️ 设置</span>
-                <span class="tm-icon tm-settings-close fa-solid fa-xmark" title="返回主页面"></span>
+                <span class="tm-settings-title">设置</span>
+                <span class="tm-settings-head-right">
+                    <kbd class="tm-kbd">Esc</kbd>
+                    <button type="button" class="tm-icon tm-settings-close" title="返回主页面 (Esc)" aria-label="关闭设置">${ICONS.close}</button>
+                </span>
             </div>
             <div class="tm-settings-body" id="tm-settings-body">
-                <div class="tm-settings-note">✏️ 修改后点击「保存设置」才会生效，并按新配置重算全部费用</div>
-                <label class="tm-field">🎯 主生成模型
+                <div class="tm-settings-note">外观即时生效并自动保存；其余配置点「保存设置」后生效并重算全部费用。</div>
+                <div class="tm-settings-section tm-settings-section-first">模型与计价</div>
+                <label class="tm-field"><span class="tm-label-row"><span class="tm-dot tm-dot-main"></span>主生成模型</span>
                     <input id="tm-set-model" class="text_pole" type="text" placeholder="留空则用拦截到的模型名">
+                    <span class="tm-model-hint" id="tm-hint-model"></span>
                 </label>
-                <label class="tm-field">📖 剧情推进模型
+                <label class="tm-field"><span class="tm-label-row"><span class="tm-dot tm-dot-plot"></span>剧情推进模型</span>
                     <input id="tm-set-plot-model" class="text_pole" type="text" placeholder="留空则用拦截到的模型名">
+                    <span class="tm-model-hint" id="tm-hint-plot-model"></span>
                 </label>
-                <label class="tm-field">📋 填表模型（含其他）
+                <label class="tm-field"><span class="tm-label-row"><span class="tm-dot tm-dot-fill"></span>填表模型（含其他）</span>
                     <input id="tm-set-fill-model" class="text_pole" type="text" placeholder="留空则用拦截到的模型名">
+                    <span class="tm-model-hint" id="tm-hint-fill-model"></span>
                 </label>
-                <label class="tm-field">💱 汇率（1 = 美元直显）
-                    <input id="tm-set-rate" class="text_pole" type="number" min="0" step="0.01">
-                </label>
-                <label class="tm-field">🗂 分类模式
-                    <select id="tm-set-mode" class="text_pole">
-                        <option value="auto">自动（窗口 + 标记）</option>
-                        <option value="markers-only">仅标记</option>
-                    </select>
-                </label>
-                <label class="tm-field">📖 剧情推进标记（逗号或换行分隔）
+                <div class="tm-batch-row">
+                    <label class="tm-field tm-field-inline">汇率（1 = 美元）
+                        <input id="tm-set-rate" class="text_pole" type="number" min="0" step="0.01">
+                    </label>
+                    <label class="tm-field tm-field-inline">分类模式
+                        <select id="tm-set-mode" class="text_pole">
+                            <option value="auto">自动（窗口 + 标记）</option>
+                            <option value="markers-only">仅标记</option>
+                        </select>
+                    </label>
+                </div>
+                <div class="tm-settings-section">分类标记</div>
+                <label class="tm-field">剧情推进标记（逗号或换行分隔）
                     <textarea id="tm-set-plot-markers" class="text_pole" rows="2"></textarea>
                 </label>
-                <label class="tm-field">📋 填表标记（逗号或换行分隔）
+                <label class="tm-field">填表标记（逗号或换行分隔）
                     <textarea id="tm-set-fill-markers" class="text_pole" rows="2"></textarea>
                 </label>
-                <div class="tm-settings-section">🎨 外观</div>
-                <label class="tm-field">字体颜色（Hex）
-                    <span class="tm-color-row">
-                        <input id="tm-set-font-color" class="text_pole" type="text" placeholder="#eaeaea" maxlength="7" spellcheck="false">
-                        <span class="tm-color-swatch" id="tm-font-swatch"></span>
-                    </span>
-                </label>
-                <label class="tm-field">背景颜色（Hex）
-                    <span class="tm-color-row">
-                        <input id="tm-set-bg-color" class="text_pole" type="text" placeholder="#20233a" maxlength="7" spellcheck="false">
-                        <span class="tm-color-swatch" id="tm-bg-swatch"></span>
-                    </span>
-                </label>
+                <div class="tm-settings-section">外观与窗口 <span class="tm-section-tag">实时保存</span></div>
+                <div class="tm-batch-row">
+                    <label class="tm-field tm-field-inline">字体颜色
+                        <span class="tm-color-row">
+                            <input id="tm-set-font-color" class="text_pole" type="text" placeholder="#eaeaea" maxlength="7" spellcheck="false">
+                            <input id="tm-font-picker" class="tm-color-picker" type="color" value="#eaeaea" title="点击选择字体颜色">
+                        </span>
+                    </label>
+                    <label class="tm-field tm-field-inline">背景颜色
+                        <span class="tm-color-row">
+                            <input id="tm-set-bg-color" class="text_pole" type="text" placeholder="#20233a" maxlength="7" spellcheck="false">
+                            <input id="tm-bg-picker" class="tm-color-picker" type="color" value="#20233a" title="点击选择背景颜色">
+                        </span>
+                    </label>
+                </div>
                 <label class="tm-field">
-                    <span class="tm-field-label">窗口透明度 <span class="tm-opacity-value" id="tm-opacity-value">82%</span></span>
+                    <span class="tm-field-label"><span>窗口透明度</span><span class="tm-opacity-value" id="tm-opacity-value">82%</span></span>
                     <input id="tm-set-opacity" class="tm-range" type="range" min="0" max="100" step="1">
                 </label>
-                <div class="tm-settings-section">🔀 模型重定向</div>
-                <div class="tm-subnote">把「读取到的模型名」按目标模型的费率计费（例：deepseek-v4-flash → deepseek-v4.1-flash）</div>
+                <div class="tm-batch-row">
+                    <button type="button" class="menu_button tm-add tm-reset-theme" id="tm-reset-theme">恢复默认外观</button>
+                    <button type="button" class="menu_button tm-add tm-reset-theme" id="tm-reset-layout">重置窗口位置</button>
+                </div>
+                <div class="tm-settings-section">模型重定向</div>
+                <div class="tm-subnote">将读取到的模型名按目标模型计费（如 deepseek-v4-flash → deepseek-v4.1-flash）</div>
                 <div class="tm-model-list" id="tm-redirect-list"></div>
                 <button type="button" class="menu_button tm-add" id="tm-add-redirect">＋ 添加重定向</button>
-                <div class="tm-settings-section">🧩 自定义模型</div>
-                <div class="tm-subnote">读取到的模型名完全一致且「启用」时，按自定义费率计费（单价单位：美元 / 百万 token）</div>
+                <div class="tm-settings-section">自定义模型</div>
+                <div class="tm-subnote">名称完全一致且启用时按自定义费率计费（单位：美元 / 百万 token）</div>
                 <div class="tm-model-list" id="tm-custom-list"></div>
                 <button type="button" class="menu_button tm-add" id="tm-add-custom">＋ 添加自定义模型</button>
-                <div class="tm-settings-section">🛠 批量修正数值</div>
-                <div class="tm-subnote">用于修复历史记录（例如渠道未返回 usage 时记下的错误输入）；新产生的记录会自动使用 API 的真实数值</div>
+                <div class="tm-settings-section">批量修正数值</div>
+                <div class="tm-subnote">用于回填历史记录的错误数值；新记录会自动采用 API 返回的真实 usage</div>
                 <div class="tm-batch-row">
                     <label class="tm-field tm-field-inline">类型
                         <select id="tm-batch-kind" class="text_pole">
@@ -2375,20 +2960,20 @@ function buildPanelSkeleton() {
                 <button type="button" class="menu_button tm-add" id="tm-batch-apply">应用批量修正</button>
                 <div class="tm-price-status" id="tm-price-status">未加载价格库</div>
                 <div class="tm-actions">
-                    <div id="tm-save-settings" class="menu_button" title="保存模型、汇率、分类标记与外观设置，并按新配置重新计算全部请求的费用">💾 保存设置</div>
-                    <div id="tm-update-prices" class="menu_button" title="从 LiteLLM 官方价格库拉取最新模型价格并缓存到本地（需联网）">🔄 更新价格库</div>
-                    <div id="tm-recount" class="menu_button" title="按当前聊天内容重新分词，统计所有楼层的 token 消耗">🧮 重新统计</div>
-                    <div id="tm-refresh" class="menu_button" title="重新扫描附加调用（剧情 / 填表）窗口并刷新面板显示">🔃 刷新</div>
-                    <div id="tm-clear" class="menu_button tm-danger" title="清空当前聊天的全部 token 统计，操作不可恢复，需输入确认">🗑 清空本聊天</div>
+                    <div id="tm-save-settings" class="menu_button tm-action-primary" title="保存模型、汇率、分类标记、重定向与自定义模型，并按新配置重新计算全部请求的费用（外观已自动保存）">保存设置</div>
+                    <div id="tm-update-prices" class="menu_button" title="从 LiteLLM 官方价格库拉取最新模型价格并缓存到本地（需联网）">更新价格库</div>
+                    <div id="tm-recount" class="menu_button" title="按当前聊天内容重新分词，统计所有楼层的 token 消耗">重新统计</div>
+                    <div id="tm-refresh" class="menu_button" title="重新扫描附加调用（剧情 / 填表）窗口并刷新面板显示">刷新扫描</div>
+                    <div id="tm-clear" class="menu_button tm-danger" title="清空当前聊天的全部 token 统计，操作不可恢复，需输入确认">清空本聊天</div>
                 </div>
                 <details class="tm-help">
-                    <summary>❓ 按钮说明</summary>
+                    <summary>按钮说明</summary>
                     <div class="tm-help-body">
-                        <div><b>💾 保存设置</b>：保存模型、汇率、分类标记与外观设置，并按新配置重新计算全部请求的费用。</div>
-                        <div><b>🔄 更新价格库</b>：从 LiteLLM 官方价格库拉取最新模型价格并缓存到本地（需联网）。</div>
-                        <div><b>🧮 重新统计</b>：按当前聊天内容重新分词，统计所有楼层的 token 消耗。</div>
-                        <div><b>🔃 刷新</b>：重新扫描附加调用（剧情 / 填表）窗口并刷新面板显示。</div>
-                        <div><b>🗑 清空本聊天</b>：清空当前聊天的全部 token 统计，操作不可恢复，需输入「清空」确认。</div>
+                        <div><b>保存设置</b>：保存模型、汇率、分类标记、重定向与自定义模型，并重算全部费用（外观改动即时自动保存）。</div>
+                        <div><b>更新价格库</b>：从 LiteLLM 拉取最新模型价格并缓存到本地（需联网）。</div>
+                        <div><b>重新统计</b>：按当前聊天内容重新分词，更新各楼层输出 token。</div>
+                        <div><b>刷新扫描</b>：重新扫描附加调用窗口并刷新面板显示。</div>
+                        <div><b>清空本聊天</b>：清空当前聊天的全部统计数据，需输入「清空」确认。</div>
                     </div>
                 </details>
             </div>
@@ -2403,19 +2988,33 @@ function bindPanelEvents(panel) {
     const settings = getSettings();
     settings.collapsed = collapsed;
     saveSettings();
+    if (!collapsed) {
+      if (panelDirty) {
+        refreshPanel();
+      }
+      fitPanelToViewport(panel);
+    }
   });
   panel.querySelector(".tm-close").addEventListener("click", () => setPanelVisible(false));
   const settingsPage = document.getElementById("tm-settings-page");
+  const gearBtn = document.getElementById("tm-settings-toggle");
   const toggleSettings = (open) => {
-    settingsPage.classList.toggle("tm-hidden", !open);
-    if (!open) {
+    settingsPage?.classList.toggle("tm-hidden", !open);
+    gearBtn?.classList.toggle("tm-icon-active", Boolean(open));
+    if (open) {
+      updateAllModelHints();
+    } else {
       applyPanelTheme(panel);
     }
   };
-  document.getElementById("tm-settings-toggle").addEventListener("click", () => {
-    toggleSettings(settingsPage.classList.contains("tm-hidden"));
+  gearBtn?.addEventListener("click", () => {
+    closeExportMenu();
+    toggleSettings(settingsPage?.classList.contains("tm-hidden"));
   });
-  panel.querySelector(".tm-settings-close").addEventListener("click", () => toggleSettings(false));
+  panel.querySelector(".tm-settings-close")?.addEventListener("click", () => toggleSettings(false));
+  document.getElementById("tm-banner-update-prices")?.addEventListener("click", handleUpdatePrices);
+  clearWindowListeners();
+  bindExportMenu(panel);
   bindTabbar(panel);
   bindFilters(panel);
   bindRequestEvents(panel);
@@ -2423,7 +3022,214 @@ function bindPanelEvents(panel) {
   applyPanelTheme(panel);
   bindDrag(panel);
   bindResize(panel);
+  bindShortcuts(panel, toggleSettings);
+  const onViewportChange = () => fitPanelToViewport(panel);
+  addWindowListener("resize", onViewportChange);
+  addWindowListener("orientationchange", onViewportChange);
+  if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
+    const vv = window.visualViewport;
+    vv.addEventListener("resize", onViewportChange);
+    windowCleanup.push(() => vv.removeEventListener("resize", onViewportChange));
+  }
   bindSettingsInputs();
+}
+function bindShortcuts(panel, toggleSettings) {
+  addWindowListener("keydown", (event) => {
+    if (event.key !== "Escape") {
+      return;
+    }
+    if (panel.classList.contains("tm-hidden")) {
+      return;
+    }
+    const exportMenu = document.getElementById("tm-export-menu");
+    if (exportMenu && !exportMenu.classList.contains("tm-hidden")) {
+      closeExportMenu();
+      return;
+    }
+    if (editingRequestId !== null) {
+      closeActiveRequestEditor();
+      return;
+    }
+    const settingsPage = document.getElementById("tm-settings-page");
+    if (settingsPage && !settingsPage.classList.contains("tm-hidden")) {
+      toggleSettings(false);
+    }
+  });
+}
+function closeExportMenu() {
+  document.getElementById("tm-export-menu")?.classList.add("tm-hidden");
+}
+function bindExportMenu(panel) {
+  const toggle = document.getElementById("tm-export-toggle");
+  const menu = document.getElementById("tm-export-menu");
+  if (!toggle || !menu) {
+    return;
+  }
+  toggle.addEventListener("click", (event) => {
+    event.stopPropagation();
+    menu.classList.toggle("tm-hidden");
+  });
+  menu.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-export]");
+    if (!button) {
+      return;
+    }
+    closeExportMenu();
+    const mode = button.dataset.export;
+    if (mode === "markdown") {
+      void handleCopyMarkdownSummary();
+    } else if (mode === "json") {
+      handleExportJson();
+    } else if (mode === "csv") {
+      handleExportCsv();
+    }
+  });
+  addWindowListener("click", (event) => {
+    if (!menu.classList.contains("tm-hidden") && !event.target?.closest?.("#tm-export-menu") && !event.target?.closest?.("#tm-export-toggle")) {
+      closeExportMenu();
+    }
+  });
+}
+function buildExportSnapshot() {
+  const settings = getSettings();
+  const rate = Number(settings.rate) || 1;
+  const entries = listRequests();
+  const pricedById = priceAllEntries(entries, rate, settings);
+  return { settings, rate, entries, pricedById };
+}
+function formatSummaryMarkdown({ rate, entries, pricedById }) {
+  const totals = sumTokens(entries);
+  const totalPriced = sumRecordsCost(entries, pricedById);
+  const totalCost = totalPriced.cost === null ? "—" : formatCost(totalPriced.cost, rate);
+  const lines = [
+    "### Token 消耗汇总",
+    `- **总花费**：${totalCost}${totalPriced.unknownCount > 0 ? `（含 ${totalPriced.unknownCount} 条未计价）` : ""}`,
+    `- **总请求**：${totals.calls} 次`,
+    `- **总 Tokens**：${formatNumber(totals.input + totals.output)}（输入 ${formatNumber(totals.input)} / 输出 ${formatNumber(totals.output)} / 缓存命中 ${formatNumber(totals.cached)} [${formatCacheRate(totals.cached, totals.input)}]${totals.cacheWrite > 0 ? ` / 缓存写入 ${formatNumber(totals.cacheWrite)}` : ""}）`,
+    "",
+    "| 分类 | 请求数 | 输入 | 输出 | 缓存命中 | 命中率 | 估算费用 |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+  ];
+  for (const kind of KIND_ORDER) {
+    const own = entries.filter((entry) => (entry.kind in KIND_META ? entry.kind : "other") === kind);
+    const t = sumTokens(own);
+    const p = sumRecordsCost(own, pricedById);
+    const c = p.cost === null ? "—" : formatCost(p.cost, rate);
+    lines.push(`| ${KIND_META[kind].label} | ${t.calls} | ${formatNumber(t.input)} | ${formatNumber(t.output)} | ${formatNumber(t.cached)} | ${formatCacheRate(t.cached, t.input)} | ${c} |`);
+  }
+  return lines.join("\n");
+}
+async function copyText(text) {
+  if (navigator?.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+    }
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+async function handleCopyMarkdownSummary() {
+  const snapshot = buildExportSnapshot();
+  const markdown = formatSummaryMarkdown(snapshot);
+  const ok = await copyText(markdown);
+  if (typeof toastr !== "undefined") {
+    if (ok) {
+      toastr.success("已复制 Markdown 汇总到剪贴板");
+    } else {
+      toastr.error("复制失败，请检查浏览器剪贴板权限");
+    }
+  }
+}
+function downloadFile(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1e3);
+}
+function exportStamp() {
+  return (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-").slice(0, 19);
+}
+function handleExportJson() {
+  const { rate, entries, pricedById } = buildExportSnapshot();
+  const currency = rate === 1 ? "USD" : "CNY";
+  const totals = sumTokens(entries);
+  const totalPriced = sumRecordsCost(entries, pricedById);
+  const payload = {
+    exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    currency,
+    rate,
+    summary: {
+      ...totals,
+      totalTokens: totals.input + totals.output,
+      cost: totalPriced.cost,
+      unpricedCount: totalPriced.unknownCount
+    },
+    requests: entries.map((entry) => {
+      const priced = pricedById.get(entry.id);
+      return {
+        ...entry,
+        pricingModel: priced?.found ? priced.pricingModel : null,
+        cost: priced?.found ? Number(priced.cost.toFixed(6)) : null
+      };
+    })
+  };
+  downloadFile(`token-monitor-${exportStamp()}.json`, JSON.stringify(payload, null, 2), "application/json;charset=utf-8");
+  if (typeof toastr !== "undefined") {
+    toastr.success(`已导出 ${entries.length} 条记录（JSON）`);
+  }
+}
+function csvCell(value) {
+  const str = value === null || value === void 0 ? "" : String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+function handleExportCsv() {
+  const { rate, entries, pricedById } = buildExportSnapshot();
+  const currency = rate === 1 ? "USD" : "CNY";
+  const header = ["ID", "时间", "分类", "楼层", "请求模型", "计价模型", "输入", "输出", "缓存命中", "缓存写入", `估算费用(${currency})`];
+  const lines = [header.map(csvCell).join(",")];
+  for (const entry of entries) {
+    const priced = pricedById.get(entry.id);
+    const kindLabel = KIND_META[entry.kind]?.label ?? KIND_META.other.label;
+    const time = Number.isFinite(Number(entry.ts)) ? new Date(Number(entry.ts)).toISOString() : "";
+    lines.push([
+      entry.id,
+      time,
+      kindLabel,
+      Number.isInteger(entry.floor) ? entry.floor : "",
+      entry.model || "",
+      priced?.found ? priced.pricingModel : "",
+      entry.input ?? "",
+      entry.output ?? "",
+      entry.cachedInput ?? 0,
+      entry.cacheWriteInput ?? 0,
+      priced?.found ? priced.cost.toFixed(6) : ""
+    ].map(csvCell).join(","));
+  }
+  downloadFile(`token-monitor-${exportStamp()}.csv`, `\uFEFF${lines.join("\r\n")}`, "text/csv;charset=utf-8");
+  if (typeof toastr !== "undefined") {
+    toastr.success(`已导出 ${entries.length} 条记录（CSV）`);
+  }
 }
 function setActiveTab(panel, tab, { persist = true } = {}) {
   const valid = tab === "summary" ? "summary" : "requests";
@@ -2436,6 +3242,7 @@ function setActiveTab(panel, tab, { persist = true } = {}) {
     const settings = getSettings();
     settings.activeTab = valid;
     saveSettings();
+    refreshPanel();
   }
 }
 function bindTabbar(panel) {
@@ -2455,59 +3262,32 @@ function bindFilters(panel) {
       } else {
         settings.requestFilter = settings.requestFilter === kind ? null : kind;
       }
+      visibleRequestLimit = REQUEST_PAGE_SIZE;
       saveSettings();
+      setActiveTab(panel, "requests", { persist: false });
+      settings.activeTab = "requests";
       refreshPanel();
-      setActiveTab(panel, "requests");
+      return;
+    }
+    const catCard = event.target.closest(".tm-cat-card[data-kind]");
+    if (catCard) {
+      const kind = catCard.dataset.kind;
+      if (kind && kind in KIND_META) {
+        settings.requestFilter = kind;
+        visibleRequestLimit = REQUEST_PAGE_SIZE;
+        settings.activeTab = "requests";
+        saveSettings();
+        setActiveTab(panel, "requests", { persist: false });
+        refreshPanel();
+      }
       return;
     }
     if (event.target.closest(".tm-filter-clear")) {
       settings.requestFilter = null;
+      visibleRequestLimit = REQUEST_PAGE_SIZE;
       saveSettings();
       refreshPanel();
     }
-  });
-}
-function bindDrag(panel) {
-  const header = panel.querySelector(".tm-header");
-  let dragging = false;
-  let startX = 0;
-  let startY = 0;
-  let originX = 0;
-  let originY = 0;
-  header.addEventListener("mousedown", (event) => {
-    if (event.target.closest(".tm-icon")) {
-      return;
-    }
-    const rect = panel.getBoundingClientRect();
-    dragging = true;
-    startX = event.clientX;
-    startY = event.clientY;
-    originX = rect.left;
-    originY = rect.top;
-    panel.style.right = "auto";
-    panel.style.bottom = "auto";
-    panel.style.left = `${originX}px`;
-    panel.style.top = `${originY}px`;
-    event.preventDefault();
-  });
-  window.addEventListener("mousemove", (event) => {
-    if (!dragging) {
-      return;
-    }
-    const nextX = Math.max(0, originX + (event.clientX - startX));
-    const nextY = Math.max(0, originY + (event.clientY - startY));
-    panel.style.left = `${nextX}px`;
-    panel.style.top = `${nextY}px`;
-  });
-  window.addEventListener("mouseup", () => {
-    if (!dragging) {
-      return;
-    }
-    dragging = false;
-    const rect = panel.getBoundingClientRect();
-    const settings = getSettings();
-    settings.panelPosition = { x: Math.round(rect.left), y: Math.round(rect.top) };
-    saveSettings();
   });
 }
 var MIN_PANEL_WIDTH = 320;
@@ -2515,58 +3295,404 @@ var MIN_PANEL_HEIGHT = 220;
 function clampSize(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
-function bindResize(panel) {
-  let resizing = null;
-  const startResize = (mode, event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    const rect = panel.getBoundingClientRect();
-    panel.style.left = `${rect.left}px`;
-    panel.style.top = `${rect.top}px`;
+function getViewportSize() {
+  const vv = window.visualViewport;
+  const useVv = Boolean(vv && (!Number.isFinite(vv.scale) || vv.scale <= 1.02));
+  const docEl = typeof document !== "undefined" ? document.documentElement : null;
+  const width = Math.round((useVv ? vv.width : 0) || docEl?.clientWidth || window.innerWidth || 1280);
+  const height = Math.round((useVv ? vv.height : 0) || docEl?.clientHeight || window.innerHeight || 800);
+  return {
+    width: Math.max(240, width),
+    height: Math.max(200, height)
+  };
+}
+function getPanelBounds(panel) {
+  const vp = getViewportSize();
+  const maxW = Math.max(200, vp.width - VIEWPORT_MARGIN * 2);
+  const maxH = Math.max(160, vp.height - VIEWPORT_MARGIN * 2);
+  const rect = typeof panel?.getBoundingClientRect === "function" ? panel.getBoundingClientRect() : null;
+  const inlineW = parseFloat(panel?.style?.width);
+  const inlineH = parseFloat(panel?.style?.height);
+  const collapsed = Boolean(panel?.classList?.contains("tm-collapsed"));
+  const rawW = (rect && rect.width > 0 ? rect.width : 0) || (Number.isFinite(inlineW) && inlineW > 0 ? inlineW : 0) || DEFAULT_PANEL_WIDTH;
+  const rawH = (rect && rect.height > 0 ? rect.height : 0) || (collapsed ? 52 : (Number.isFinite(inlineH) && inlineH > 0 ? inlineH : 0) || Math.round(vp.height * 0.72));
+  return {
+    vp,
+    maxW,
+    maxH,
+    width: Math.min(Math.round(rawW), maxW),
+    height: Math.min(Math.round(rawH), maxH)
+  };
+}
+function clampPositionToViewport(x, y, panel = null) {
+  const { vp, width, height } = getPanelBounds(panel);
+  const maxX = Math.max(VIEWPORT_MARGIN, vp.width - width - VIEWPORT_MARGIN);
+  const maxY = Math.max(VIEWPORT_MARGIN, vp.height - height - VIEWPORT_MARGIN);
+  return {
+    x: Math.round(clampSize(x, VIEWPORT_MARGIN, maxX)),
+    y: Math.round(clampSize(y, VIEWPORT_MARGIN, maxY))
+  };
+}
+function resolveSavedPosition(position, panel) {
+  if (!position || !Number.isFinite(position.x) || !Number.isFinite(position.y)) {
+    return null;
+  }
+  const { vp, width, height } = getPanelBounds(panel);
+  const maxX = Math.max(VIEWPORT_MARGIN, vp.width - width - VIEWPORT_MARGIN);
+  const maxY = Math.max(VIEWPORT_MARGIN, vp.height - height - VIEWPORT_MARGIN);
+  const travelX = Math.max(0, maxX - VIEWPORT_MARGIN);
+  const travelY = Math.max(0, maxY - VIEWPORT_MARGIN);
+  const hasRatios = Number.isFinite(position.rx) && Number.isFinite(position.ry);
+  const differentViewport = Number.isFinite(position.vw) && Number.isFinite(position.vh) && (Math.abs(position.vw - vp.width) > 4 || Math.abs(position.vh - vp.height) > 4);
+  if (hasRatios && differentViewport) {
+    const rx = clampSize(position.rx, 0, 1);
+    const ry = clampSize(position.ry, 0, 1);
+    return {
+      x: Math.round(VIEWPORT_MARGIN + rx * travelX),
+      y: Math.round(VIEWPORT_MARGIN + ry * travelY)
+    };
+  }
+  return {
+    x: Math.round(clampSize(position.x, VIEWPORT_MARGIN, maxX)),
+    y: Math.round(clampSize(position.y, VIEWPORT_MARGIN, maxY))
+  };
+}
+function buildSavedPosition(x, y, panel) {
+  const { vp, width, height } = getPanelBounds(panel);
+  const maxX = Math.max(VIEWPORT_MARGIN, vp.width - width - VIEWPORT_MARGIN);
+  const maxY = Math.max(VIEWPORT_MARGIN, vp.height - height - VIEWPORT_MARGIN);
+  const clampedX = Math.round(clampSize(x, VIEWPORT_MARGIN, maxX));
+  const clampedY = Math.round(clampSize(y, VIEWPORT_MARGIN, maxY));
+  const travelX = Math.max(0, maxX - VIEWPORT_MARGIN);
+  const travelY = Math.max(0, maxY - VIEWPORT_MARGIN);
+  const rx = travelX > 0 ? clampSize((clampedX - VIEWPORT_MARGIN) / travelX, 0, 1) : 0;
+  const ry = travelY > 0 ? clampSize((clampedY - VIEWPORT_MARGIN) / travelY, 0, 1) : 0;
+  return {
+    x: clampedX,
+    y: clampedY,
+    rx: Number(rx.toFixed(4)),
+    ry: Number(ry.toFixed(4)),
+    vw: vp.width,
+    vh: vp.height
+  };
+}
+function getEffectiveSavedLayout() {
+  const local = loadDeviceLayout();
+  const settings = getSettings();
+  return {
+    position: local.position ?? settings.panelPosition ?? null,
+    size: local.size ?? settings.panelSize ?? null
+  };
+}
+function persistPanelLayout({ position, size }) {
+  const settings = getSettings();
+  if (position !== void 0) {
+    settings.panelPosition = position;
+  }
+  if (size !== void 0) {
+    settings.panelSize = size;
+  }
+  saveDeviceLayout({ position, size });
+  saveSettings();
+}
+function fitPanelToViewport(panel) {
+  if (!panel || panel.classList.contains("tm-hidden")) {
+    return;
+  }
+  const { vp, maxW, maxH } = getPanelBounds(panel);
+  const { position, size } = getEffectiveSavedLayout();
+  if (size && Number.isFinite(size.w) && Number.isFinite(size.h)) {
+    const minW = Math.min(MIN_PANEL_WIDTH, maxW);
+    const minH = Math.min(MIN_PANEL_HEIGHT, maxH);
+    panel.style.width = `${Math.round(clampSize(size.w, minW, maxW))}px`;
+    panel.style.height = `${Math.round(clampSize(size.h, minH, maxH))}px`;
+    panel.classList.add("tm-resized");
+  } else if (panel.style.width) {
+    const curW = parseFloat(panel.style.width);
+    if (Number.isFinite(curW) && curW > maxW) {
+      panel.style.width = `${Math.round(maxW)}px`;
+    }
+  }
+  if (panel.style.left && panel.style.left !== "auto") {
+    const left = parseFloat(panel.style.left);
+    const top = parseFloat(panel.style.top);
+    if (Number.isFinite(left) && Number.isFinite(top)) {
+      const clamped = clampPositionToViewport(left, top, panel);
+      panel.style.left = `${clamped.x}px`;
+      panel.style.top = `${clamped.y}px`;
+      return;
+    }
+  }
+  if (position) {
+    const resolved = resolveSavedPosition(position, panel);
+    if (resolved) {
+      panel.style.left = `${resolved.x}px`;
+      panel.style.top = `${resolved.y}px`;
+      panel.style.right = "auto";
+      panel.style.bottom = "auto";
+    }
+    return;
+  }
+  const rect = typeof panel.getBoundingClientRect === "function" ? panel.getBoundingClientRect() : null;
+  if (rect && (rect.left < VIEWPORT_MARGIN || rect.top < VIEWPORT_MARGIN || rect.right > vp.width - VIEWPORT_MARGIN || rect.bottom > vp.height - VIEWPORT_MARGIN)) {
+    const clamped = clampPositionToViewport(rect.left, rect.top, panel);
+    panel.style.left = `${clamped.x}px`;
+    panel.style.top = `${clamped.y}px`;
     panel.style.right = "auto";
     panel.style.bottom = "auto";
+  }
+}
+function resetPanelLayout() {
+  clearDeviceLayout();
+  const settings = getSettings();
+  settings.panelPosition = null;
+  settings.panelSize = null;
+  saveSettings();
+  const panel = document.getElementById(PANEL_ID);
+  if (!panel) {
+    return;
+  }
+  panel.classList.remove("tm-resized");
+  panel.style.left = "";
+  panel.style.top = "";
+  panel.style.right = "";
+  panel.style.bottom = "";
+  panel.style.width = "";
+  panel.style.height = "";
+  fitPanelToViewport(panel);
+}
+function eventPoint(event) {
+  if (event?.touches?.length) {
+    return { x: event.touches[0].clientX, y: event.touches[0].clientY };
+  }
+  if (event?.changedTouches?.length) {
+    return { x: event.changedTouches[0].clientX, y: event.changedTouches[0].clientY };
+  }
+  return { x: event?.clientX ?? 0, y: event?.clientY ?? 0 };
+}
+function bindDrag(panel) {
+  const header = panel.querySelector(".tm-header");
+  if (!header) {
+    return;
+  }
+  const usePointer = typeof PointerEvent !== "undefined";
+  let dragging = false;
+  let activePointerId = null;
+  let startX = 0;
+  let startY = 0;
+  let originX = 0;
+  let originY = 0;
+  const beginDrag = (event, isTouchFallback = false) => {
+    if (event.target?.closest?.(".tm-icon")) {
+      return;
+    }
+    if (usePointer && !isTouchFallback && event.pointerType === "mouse" && event.button !== 0) {
+      return;
+    }
+    if (isTouchFallback && event.touches && event.touches.length > 1) {
+      return;
+    }
+    const rect = panel.getBoundingClientRect();
+    const pt = eventPoint(event);
+    dragging = true;
+    activePointerId = usePointer && !isTouchFallback ? event.pointerId : null;
+    startX = pt.x;
+    startY = pt.y;
+    originX = rect.left;
+    originY = rect.top;
+    panel.style.right = "auto";
+    panel.style.bottom = "auto";
+    panel.style.left = `${Math.round(originX)}px`;
+    panel.style.top = `${Math.round(originY)}px`;
+    if (activePointerId !== null && typeof header.setPointerCapture === "function") {
+      try {
+        header.setPointerCapture(activePointerId);
+      } catch {
+      }
+    }
+    if (event.cancelable !== false) {
+      event.preventDefault();
+    }
+  };
+  const moveDrag = (event, isTouchFallback = false) => {
+    if (!dragging) {
+      return;
+    }
+    if (usePointer && !isTouchFallback && activePointerId !== null && event.pointerId !== activePointerId) {
+      return;
+    }
+    const pt = eventPoint(event);
+    const clamped = clampPositionToViewport(originX + (pt.x - startX), originY + (pt.y - startY), panel);
+    panel.style.left = `${clamped.x}px`;
+    panel.style.top = `${clamped.y}px`;
+    if (event.cancelable !== false) {
+      event.preventDefault();
+    }
+  };
+  const finishDrag = (event, isTouchFallback = false) => {
+    if (!dragging) {
+      return;
+    }
+    if (usePointer && !isTouchFallback && activePointerId !== null && event?.pointerId !== void 0 && event.pointerId !== activePointerId) {
+      return;
+    }
+    const capturedId = activePointerId;
+    dragging = false;
+    activePointerId = null;
+    if (capturedId !== null && typeof header.releasePointerCapture === "function") {
+      try {
+        header.releasePointerCapture(capturedId);
+      } catch {
+      }
+    }
+    const rect = panel.getBoundingClientRect();
+    const saved = buildSavedPosition(rect.left, rect.top, panel);
+    panel.style.left = `${saved.x}px`;
+    panel.style.top = `${saved.y}px`;
+    persistPanelLayout({ position: saved });
+  };
+  if (usePointer) {
+    header.addEventListener("pointerdown", (event) => beginDrag(event, false));
+    header.addEventListener("lostpointercapture", (event) => finishDrag(event, false));
+    addWindowListener("pointermove", (event) => moveDrag(event, false));
+    addWindowListener("pointerup", (event) => finishDrag(event, false));
+    addWindowListener("pointercancel", (event) => finishDrag(event, false));
+    addWindowListener("touchmove", (event) => {
+      if (dragging && event.cancelable !== false) {
+        event.preventDefault();
+      }
+    }, { passive: false });
+  } else {
+    header.addEventListener("mousedown", (event) => beginDrag(event, false));
+    addWindowListener("mousemove", (event) => moveDrag(event, false));
+    addWindowListener("mouseup", (event) => finishDrag(event, false));
+    header.addEventListener("touchstart", (event) => beginDrag(event, true), { passive: false });
+    addWindowListener("touchmove", (event) => moveDrag(event, true), { passive: false });
+    addWindowListener("touchend", (event) => finishDrag(event, true));
+    addWindowListener("touchcancel", (event) => finishDrag(event, true));
+  }
+}
+function bindResize(panel) {
+  const usePointer = typeof PointerEvent !== "undefined";
+  let resizing = null;
+  const startResize = (mode, handle, event, isTouchFallback = false) => {
+    if (usePointer && !isTouchFallback && event.pointerType === "mouse" && event.button !== 0) {
+      return;
+    }
+    if (isTouchFallback && event.touches && event.touches.length > 1) {
+      return;
+    }
+    if (event.cancelable !== false) {
+      event.preventDefault();
+    }
+    event.stopPropagation();
+    const rect = panel.getBoundingClientRect();
+    const pt = eventPoint(event);
+    panel.style.left = `${Math.round(rect.left)}px`;
+    panel.style.top = `${Math.round(rect.top)}px`;
+    panel.style.right = "auto";
+    panel.style.bottom = "auto";
+    const pointerId = usePointer && !isTouchFallback ? event.pointerId : null;
     resizing = {
       mode,
-      startX: event.clientX,
-      startY: event.clientY,
+      handle,
+      pointerId,
+      startX: pt.x,
+      startY: pt.y,
       left: rect.left,
       top: rect.top,
       width: rect.width,
       height: rect.height
     };
     panel.classList.add("tm-resized");
+    if (pointerId !== null && typeof handle?.setPointerCapture === "function") {
+      try {
+        handle.setPointerCapture(pointerId);
+      } catch {
+      }
+    }
   };
-  panel.querySelector(".tm-resize-bl")?.addEventListener("mousedown", (event) => startResize("bl", event));
-  panel.querySelector(".tm-resize-br")?.addEventListener("mousedown", (event) => startResize("br", event));
-  window.addEventListener("mousemove", (event) => {
+  const moveResize = (event, isTouchFallback = false) => {
     if (!resizing) {
       return;
     }
-    const dx = event.clientX - resizing.startX;
-    const dy = event.clientY - resizing.startY;
-    const maxWidth = window.innerWidth - 20;
-    const maxHeight = window.innerHeight * 0.95;
+    if (usePointer && !isTouchFallback && resizing.pointerId !== null && event.pointerId !== resizing.pointerId) {
+      return;
+    }
+    const pt = eventPoint(event);
+    const dx = pt.x - resizing.startX;
+    const dy = pt.y - resizing.startY;
+    const vp = getViewportSize();
+    const maxWidth = Math.max(200, vp.width - VIEWPORT_MARGIN * 2);
+    const maxHeight = Math.max(160, vp.height - VIEWPORT_MARGIN * 2);
+    const minWidth = Math.min(MIN_PANEL_WIDTH, maxWidth);
+    const minHeight = Math.min(MIN_PANEL_HEIGHT, maxHeight);
     const width = clampSize(
       resizing.mode === "br" ? resizing.width + dx : resizing.width - dx,
-      MIN_PANEL_WIDTH,
+      minWidth,
       maxWidth
     );
-    const height = clampSize(resizing.height + dy, MIN_PANEL_HEIGHT, maxHeight);
+    const height = clampSize(resizing.height + dy, minHeight, maxHeight);
     panel.style.width = `${Math.round(width)}px`;
     panel.style.height = `${Math.round(height)}px`;
-    panel.style.left = `${Math.round(resizing.mode === "bl" ? resizing.left + (resizing.width - width) : resizing.left)}px`;
-  });
-  window.addEventListener("mouseup", () => {
+    const nextLeft = resizing.mode === "bl" ? resizing.left + (resizing.width - width) : resizing.left;
+    const maxLeft = Math.max(VIEWPORT_MARGIN, vp.width - width - VIEWPORT_MARGIN);
+    panel.style.left = `${Math.round(clampSize(nextLeft, VIEWPORT_MARGIN, maxLeft))}px`;
+    if (event.cancelable !== false) {
+      event.preventDefault();
+    }
+  };
+  const finishResize = (event, isTouchFallback = false) => {
     if (!resizing) {
       return;
     }
+    if (usePointer && !isTouchFallback && resizing.pointerId !== null && event?.pointerId !== void 0 && event.pointerId !== resizing.pointerId) {
+      return;
+    }
+    const { handle, pointerId } = resizing;
     resizing = null;
+    if (pointerId !== null && typeof handle?.releasePointerCapture === "function") {
+      try {
+        handle.releasePointerCapture(pointerId);
+      } catch {
+      }
+    }
     const rect = panel.getBoundingClientRect();
-    const settings = getSettings();
-    settings.panelSize = { w: Math.round(rect.width), h: Math.round(rect.height) };
-    settings.panelPosition = { x: Math.round(rect.left), y: Math.round(rect.top) };
-    saveSettings();
-  });
+    const vp = getViewportSize();
+    const savedPos = buildSavedPosition(rect.left, rect.top, panel);
+    panel.style.left = `${savedPos.x}px`;
+    panel.style.top = `${savedPos.y}px`;
+    persistPanelLayout({
+      size: { w: Math.round(rect.width), h: Math.round(rect.height), vw: vp.width, vh: vp.height },
+      position: savedPos
+    });
+  };
+  const bl = panel.querySelector(".tm-resize-bl");
+  const br = panel.querySelector(".tm-resize-br");
+  if (usePointer) {
+    bl?.addEventListener("pointerdown", (event) => startResize("bl", bl, event, false));
+    br?.addEventListener("pointerdown", (event) => startResize("br", br, event, false));
+    bl?.addEventListener("lostpointercapture", (event) => finishResize(event, false));
+    br?.addEventListener("lostpointercapture", (event) => finishResize(event, false));
+    addWindowListener("pointermove", (event) => moveResize(event, false));
+    addWindowListener("pointerup", (event) => finishResize(event, false));
+    addWindowListener("pointercancel", (event) => finishResize(event, false));
+    addWindowListener("touchmove", (event) => {
+      if (resizing && event.cancelable !== false) {
+        event.preventDefault();
+      }
+    }, { passive: false });
+  } else {
+    bl?.addEventListener("mousedown", (event) => startResize("bl", bl, event, false));
+    br?.addEventListener("mousedown", (event) => startResize("br", br, event, false));
+    addWindowListener("mousemove", (event) => moveResize(event, false));
+    addWindowListener("mouseup", (event) => finishResize(event, false));
+    bl?.addEventListener("touchstart", (event) => startResize("bl", bl, event, true), { passive: false });
+    br?.addEventListener("touchstart", (event) => startResize("br", br, event, true), { passive: false });
+    addWindowListener("touchmove", (event) => moveResize(event, true), { passive: false });
+    addWindowListener("touchend", (event) => finishResize(event, true));
+    addWindowListener("touchcancel", (event) => finishResize(event, true));
+  }
 }
 function normalizeRedirects(value) {
   if (!Array.isArray(value)) {
@@ -2610,12 +3736,94 @@ function customRowHtml(row) {
             <button type="button" class="tm-row-del" title="删除该行" aria-label="删除">✕</button>
         </div>`;
 }
+function getDraftCustomModelNames() {
+  const domRows = readCustomModelsFromDom();
+  const source = domRows.length > 0 ? domRows : normalizeCustomModels(getSettings().customModels);
+  return source.filter((item) => item.enabled !== false && item.name).map((item) => item.name);
+}
+function getDraftBillingConfig() {
+  const redirects = readRedirectsFromDom().filter((item) => item.from && item.to);
+  const customs = readCustomModelsFromDom().filter((item) => item.name);
+  const saved = getSettings();
+  const redirectList = document.getElementById("tm-redirect-list");
+  const customList = document.getElementById("tm-custom-list");
+  return {
+    modelRedirects: redirectList ? redirects : normalizeRedirects(saved.modelRedirects),
+    customModels: customList ? customs : normalizeCustomModels(saved.customModels)
+  };
+}
+function describeModelMatch(modelName, billing) {
+  const name = String(modelName ?? "").trim();
+  if (!name) {
+    return { text: "", cls: "" };
+  }
+  const target = resolveBillingTarget(name, billing);
+  if (target.found && target.type === "custom") {
+    return target.redirectedFrom ? { text: `✓ 重定向至自定义模型：${target.model}`, cls: "tm-hint-ok" } : { text: "✓ 已匹配自定义模型", cls: "tm-hint-ok" };
+  }
+  if (target.found && target.type === "catalogue") {
+    const resolved2 = resolvePrice(target.model);
+    if (resolved2.found) {
+      return {
+        text: resolved2.fuzzy ? `≈ 重定向并模糊匹配：${resolved2.key}` : `✓ 重定向至价格库：${target.model}`,
+        cls: resolved2.fuzzy ? "tm-hint-fuzzy" : "tm-hint-ok"
+      };
+    }
+    return { text: `⚠ 重定向目标「${target.model}」未在价格库中找到`, cls: "tm-hint-warn" };
+  }
+  const resolved = resolvePrice(name);
+  if (resolved.found) {
+    return resolved.fuzzy ? { text: `≈ 模糊匹配价格库：${resolved.key}`, cls: "tm-hint-fuzzy" } : { text: "✓ 已匹配价格库", cls: "tm-hint-ok" };
+  }
+  if (getPriceMeta().count === 0) {
+    return { text: "ℹ 价格库尚未加载，请先点击「更新价格库」", cls: "tm-hint-warn" };
+  }
+  return { text: "⚠ 未在价格库中找到，可能无法计价", cls: "tm-hint-warn" };
+}
+function updateAllModelHints() {
+  const billing = getDraftBillingConfig();
+  const pairs = [
+    ["tm-set-model", "tm-hint-model"],
+    ["tm-set-plot-model", "tm-hint-plot-model"],
+    ["tm-set-fill-model", "tm-hint-fill-model"]
+  ];
+  for (const [inputId, hintId] of pairs) {
+    const input = document.getElementById(inputId);
+    const hint = document.getElementById(hintId);
+    if (!input || !hint) {
+      continue;
+    }
+    const info = describeModelMatch(input.value, billing);
+    hint.textContent = info.text;
+    hint.className = `tm-model-hint${info.cls ? ` ${info.cls}` : ""}`;
+  }
+}
+function setSettingsDirty(dirty) {
+  settingsDirty = Boolean(dirty);
+  const button = document.getElementById("tm-save-settings");
+  if (!button) {
+    return;
+  }
+  button.classList.toggle("tm-dirty", settingsDirty);
+  button.textContent = settingsDirty ? "保存设置 · 未保存" : "保存设置";
+}
 function renderRedirects(rows) {
   const container = document.getElementById("tm-redirect-list");
   if (!container) {
     return;
   }
+  destroyRedirectCombos();
   container.innerHTML = rows.length ? rows.map(redirectRowHtml).join("") : '<div class="tm-model-empty">暂无重定向</div>';
+  const targets = container.querySelectorAll(".tm-in-to");
+  for (const input of targets) {
+    redirectCombos.push(attachModelCombo(input, {
+      getExtraModels: getDraftCustomModelNames,
+      onCommit: () => {
+        setSettingsDirty(true);
+        updateAllModelHints();
+      }
+    }));
+  }
 }
 function renderCustomModels(rows) {
   const container = document.getElementById("tm-custom-list");
@@ -2656,12 +3864,13 @@ function bindModelListEditors(settings) {
   renderRedirects(normalizeRedirects(settings.modelRedirects));
   renderCustomModels(normalizeCustomModels(settings.customModels));
   const redirectList = document.getElementById("tm-redirect-list");
-  document.getElementById("tm-add-redirect").addEventListener("click", () => {
+  document.getElementById("tm-add-redirect")?.addEventListener("click", () => {
     const rows = readRedirectsFromDom();
     rows.push({ from: "", to: "" });
     renderRedirects(rows);
+    setSettingsDirty(true);
   });
-  redirectList.addEventListener("click", (event) => {
+  redirectList?.addEventListener("click", (event) => {
     if (!event.target.closest(".tm-row-del")) {
       return;
     }
@@ -2671,14 +3880,21 @@ function bindModelListEditors(settings) {
       rows.splice(index, 1);
     }
     renderRedirects(rows);
+    setSettingsDirty(true);
+    updateAllModelHints();
+  });
+  redirectList?.addEventListener("input", () => {
+    setSettingsDirty(true);
+    updateAllModelHints();
   });
   const customList = document.getElementById("tm-custom-list");
-  document.getElementById("tm-add-custom").addEventListener("click", () => {
+  document.getElementById("tm-add-custom")?.addEventListener("click", () => {
     const rows = readCustomModelsFromDom();
     rows.push({ name: "", input: "", output: "", cacheRead: "", cacheWrite: "", enabled: true });
     renderCustomModels(rows);
+    setSettingsDirty(true);
   });
-  customList.addEventListener("click", (event) => {
+  customList?.addEventListener("click", (event) => {
     if (!event.target.closest(".tm-row-del")) {
       return;
     }
@@ -2688,6 +3904,16 @@ function bindModelListEditors(settings) {
       rows.splice(index, 1);
     }
     renderCustomModels(rows);
+    setSettingsDirty(true);
+    updateAllModelHints();
+  });
+  customList?.addEventListener("input", () => {
+    setSettingsDirty(true);
+    updateAllModelHints();
+  });
+  customList?.addEventListener("change", () => {
+    setSettingsDirty(true);
+    updateAllModelHints();
   });
 }
 function bindSettingsInputs() {
@@ -2702,9 +3928,9 @@ function bindSettingsInputs() {
   const fillMarkers = document.getElementById("tm-set-fill-markers");
   const fontColorInput = document.getElementById("tm-set-font-color");
   const bgColorInput = document.getElementById("tm-set-bg-color");
+  const fontPicker = document.getElementById("tm-font-picker");
+  const bgPicker = document.getElementById("tm-bg-picker");
   const opacityInput = document.getElementById("tm-set-opacity");
-  const fontSwatch = document.getElementById("tm-font-swatch");
-  const bgSwatch = document.getElementById("tm-bg-swatch");
   const opacityValue = document.getElementById("tm-opacity-value");
   modelInput.value = settings.mainGenModel ?? "";
   plotModelInput.value = settings.plotModel ?? "";
@@ -2713,12 +3939,19 @@ function bindSettingsInputs() {
   modeSelect.value = settings.classifyMode ?? "auto";
   plotMarkers.value = markers.plotMarkers.join("\n");
   fillMarkers.value = markers.fillMarkers.join("\n");
-  fontColorInput.value = normalizeHexColor(settings.fontColor) || DEFAULT_FONT_COLOR;
-  bgColorInput.value = normalizeHexColor(settings.bgColor) || DEFAULT_BG_COLOR;
-  opacityInput.value = String(clampSize(Number(settings.bgOpacity ?? DEFAULT_BG_OPACITY), 0, 100));
+  const initialFont = normalizeHexColor(settings.fontColor) || DEFAULT_FONT_COLOR;
+  const initialBg = normalizeHexColor(settings.bgColor) || DEFAULT_BG_COLOR;
+  const initialOpacity = clampSize(Number(settings.bgOpacity ?? DEFAULT_BG_OPACITY), 0, 100);
+  fontColorInput.value = initialFont;
+  bgColorInput.value = initialBg;
+  if (fontPicker) {
+    fontPicker.value = initialFont;
+  }
+  if (bgPicker) {
+    bgPicker.value = initialBg;
+  }
+  opacityInput.value = String(initialOpacity);
   opacityValue.textContent = `${opacityInput.value}%`;
-  fontSwatch.style.background = fontColorInput.value;
-  bgSwatch.style.background = bgColorInput.value;
   let themeFrame = 0;
   let pendingTheme = null;
   const commitTheme = () => {
@@ -2729,51 +3962,181 @@ function bindSettingsInputs() {
       return;
     }
     const current = getSettings();
-    current.fontColor = values.fontColor;
-    current.bgColor = values.bgColor;
-    current.bgOpacity = values.bgOpacity;
+    if (values.fontColor !== void 0) {
+      current.fontColor = values.fontColor;
+    }
+    if (values.bgColor !== void 0) {
+      current.bgColor = values.bgColor;
+    }
+    if (values.bgOpacity !== void 0) {
+      current.bgOpacity = values.bgOpacity;
+    }
     applyThemeValues(document.getElementById(PANEL_ID), values);
     saveSettings();
   };
-  const previewTheme = () => {
-    const font = normalizeHexColor(fontColorInput.value) || DEFAULT_FONT_COLOR;
-    const bg = normalizeHexColor(bgColorInput.value) || DEFAULT_BG_COLOR;
-    fontColorInput.value = font;
-    bgColorInput.value = bg;
-    fontSwatch.style.background = font;
-    bgSwatch.style.background = bg;
-    opacityValue.textContent = `${opacityInput.value}%`;
-    pendingTheme = { fontColor: font, bgColor: bg, bgOpacity: Number(opacityInput.value) };
+  const scheduleThemeCommit = (partial) => {
+    pendingTheme = { ...pendingTheme ?? {}, ...partial };
     if (themeFrame) {
       return;
     }
-    themeFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame(commitTheme) : setTimeout(commitTheme, 16);
+    if (typeof requestAnimationFrame === "function") {
+      let pending = true;
+      const id = requestAnimationFrame(() => {
+        pending = false;
+        commitTheme();
+      });
+      themeFrame = pending ? id : 0;
+    } else {
+      themeFrame = setTimeout(commitTheme, 16);
+    }
   };
-  fontColorInput.addEventListener("input", previewTheme);
-  bgColorInput.addEventListener("input", previewTheme);
-  opacityInput.addEventListener("input", previewTheme);
-  combos = [modelInput, plotModelInput, fillModelInput].map((input) => attachModelCombo(input));
+  fontColorInput.addEventListener("input", () => {
+    const valid = normalizeHexColor(fontColorInput.value);
+    if (!valid) {
+      return;
+    }
+    if (fontPicker) {
+      fontPicker.value = valid;
+    }
+    scheduleThemeCommit({ fontColor: valid });
+  });
+  fontColorInput.addEventListener("blur", () => {
+    const valid = normalizeHexColor(fontColorInput.value) || storedTheme().fontColor;
+    fontColorInput.value = valid;
+    if (fontPicker) {
+      fontPicker.value = valid;
+    }
+    scheduleThemeCommit({ fontColor: valid });
+  });
+  bgColorInput.addEventListener("input", () => {
+    const valid = normalizeHexColor(bgColorInput.value);
+    if (!valid) {
+      return;
+    }
+    if (bgPicker) {
+      bgPicker.value = valid;
+    }
+    scheduleThemeCommit({ bgColor: valid });
+  });
+  bgColorInput.addEventListener("blur", () => {
+    const valid = normalizeHexColor(bgColorInput.value) || storedTheme().bgColor;
+    bgColorInput.value = valid;
+    if (bgPicker) {
+      bgPicker.value = valid;
+    }
+    scheduleThemeCommit({ bgColor: valid });
+  });
+  fontPicker?.addEventListener("input", () => {
+    const valid = normalizeHexColor(fontPicker.value) || DEFAULT_FONT_COLOR;
+    fontColorInput.value = valid;
+    scheduleThemeCommit({ fontColor: valid });
+  });
+  bgPicker?.addEventListener("input", () => {
+    const valid = normalizeHexColor(bgPicker.value) || DEFAULT_BG_COLOR;
+    bgColorInput.value = valid;
+    scheduleThemeCommit({ bgColor: valid });
+  });
+  opacityInput.addEventListener("input", () => {
+    const value = clampSize(Number(opacityInput.value), 0, 100);
+    opacityValue.textContent = `${value}%`;
+    scheduleThemeCommit({ bgOpacity: value });
+  });
+  document.getElementById("tm-reset-theme")?.addEventListener("click", () => {
+    fontColorInput.value = DEFAULT_FONT_COLOR;
+    bgColorInput.value = DEFAULT_BG_COLOR;
+    if (fontPicker) {
+      fontPicker.value = DEFAULT_FONT_COLOR;
+    }
+    if (bgPicker) {
+      bgPicker.value = DEFAULT_BG_COLOR;
+    }
+    opacityInput.value = String(DEFAULT_BG_OPACITY);
+    opacityValue.textContent = `${DEFAULT_BG_OPACITY}%`;
+    const current = getSettings();
+    current.fontColor = DEFAULT_FONT_COLOR;
+    current.bgColor = DEFAULT_BG_COLOR;
+    current.bgOpacity = DEFAULT_BG_OPACITY;
+    applyPanelTheme();
+    saveSettings();
+    if (typeof toastr !== "undefined") {
+      toastr.success("已恢复默认外观");
+    }
+  });
+  document.getElementById("tm-reset-layout")?.addEventListener("click", () => {
+    resetPanelLayout();
+    if (typeof toastr !== "undefined") {
+      toastr.success("已重置窗口位置与大小");
+    }
+  });
+  const markDraftDirty = () => {
+    setSettingsDirty(true);
+    updateAllModelHints();
+  };
+  for (const el of [modelInput, plotModelInput, fillModelInput, rateInput, plotMarkers, fillMarkers]) {
+    el.addEventListener("input", markDraftDirty);
+  }
+  modeSelect.addEventListener("change", markDraftDirty);
+  destroyCombos();
+  combos = [modelInput, plotModelInput, fillModelInput].map((input) => attachModelCombo(input, {
+    getExtraModels: getDraftCustomModelNames,
+    onCommit: markDraftDirty
+  }));
   bindModelListEditors(settings);
-  document.getElementById("tm-save-settings").addEventListener("click", handleSaveSettings);
-  document.getElementById("tm-update-prices").addEventListener("click", handleUpdatePrices);
-  document.getElementById("tm-refresh").addEventListener("click", () => {
+  setSettingsDirty(false);
+  updateAllModelHints();
+  document.getElementById("tm-save-settings")?.addEventListener("click", handleSaveSettings);
+  document.getElementById("tm-update-prices")?.addEventListener("click", handleUpdatePrices);
+  document.getElementById("tm-refresh")?.addEventListener("click", () => {
     rescanAuxFrames();
-    refreshPanel();
+    refreshPanel({ force: true });
+    if (typeof toastr !== "undefined") {
+      toastr.info("已重新扫描并刷新面板");
+    }
   });
-  document.getElementById("tm-recount").addEventListener("click", async () => {
+  document.getElementById("tm-recount")?.addEventListener("click", handleRecountChat);
+  document.getElementById("tm-clear")?.addEventListener("click", handleClearChat);
+  document.getElementById("tm-batch-apply")?.addEventListener("click", handleBatchFix);
+}
+async function handleRecountChat() {
+  const button = document.getElementById("tm-recount");
+  if (button?.classList.contains("disabled")) {
+    return;
+  }
+  const prevText = button?.textContent;
+  if (button) {
+    button.classList.add("disabled");
+    button.textContent = "统计中…";
+  }
+  try {
     await recomputeChat();
-    refreshPanel();
-  });
-  document.getElementById("tm-clear").addEventListener("click", handleClearChat);
-  document.getElementById("tm-batch-apply").addEventListener("click", handleBatchFix);
+    refreshPanel({ force: true });
+    if (typeof toastr !== "undefined") {
+      toastr.success("已完成重新统计");
+    }
+  } catch (error) {
+    console.error("[TokenMonitor] recount failed:", error);
+    if (typeof toastr !== "undefined") {
+      toastr.error("重新统计失败，请查看控制台日志");
+    }
+  } finally {
+    if (button) {
+      button.classList.remove("disabled");
+      button.textContent = prevText || "重新统计";
+    }
+  }
 }
 async function handleClearChat() {
   const confirmed = await confirmChatClear();
   if (!confirmed) {
     return;
   }
+  visibleRequestLimit = REQUEST_PAGE_SIZE;
+  editingRequestId = null;
   clearChatTokenData();
-  refreshPanel();
+  refreshPanel({ force: true });
+  if (typeof toastr !== "undefined") {
+    toastr.success("已清空当前聊天的 token 统计");
+  }
 }
 async function confirmChatClear() {
   const warning = "即将清空当前聊天的<b>全部</b> token 消耗数据（请求流水、楼层统计与汇总），<b>操作无法复原</b>。";
@@ -2846,14 +4209,24 @@ function handleSaveSettings() {
   });
   applyClassification();
   applyPanelTheme();
-  refreshPanel();
+  setSettingsDirty(false);
+  updateAllModelHints();
+  refreshPanel({ force: true });
   if (typeof toastr !== "undefined") {
     toastr.success("设置已保存，费用已按当前配置重新计算");
   }
 }
 async function handleUpdatePrices() {
   const button = document.getElementById("tm-update-prices");
+  const bannerBtn = document.getElementById("tm-banner-update-prices");
+  if (button?.classList.contains("disabled")) {
+    return;
+  }
   button?.classList.add("disabled");
+  if (bannerBtn) {
+    bannerBtn.disabled = true;
+    bannerBtn.textContent = "更新中…";
+  }
   try {
     const result = await updatePrices();
     if (result.ok) {
@@ -2865,8 +4238,14 @@ async function handleUpdatePrices() {
     }
   } finally {
     button?.classList.remove("disabled");
+    if (bannerBtn) {
+      bannerBtn.disabled = false;
+      bannerBtn.textContent = "立即更新";
+    }
     updatePriceStatus();
-    refreshPanel();
+    updatePriceBanner();
+    updateAllModelHints();
+    refreshPanel({ force: true });
   }
 }
 function handleBatchFix() {
@@ -2898,7 +4277,8 @@ function handleBatchFix() {
     }
     return;
   }
-  let changed = 0;
+  const updates = [];
+  const rounded = Math.round(value);
   for (const entry of listRequests()) {
     const entryKind = entry.kind in KIND_META ? entry.kind : "other";
     if (kind !== "all" && entryKind !== kind) {
@@ -2908,10 +4288,10 @@ function handleBatchFix() {
     if (match !== null && (current ?? null) !== match) {
       continue;
     }
-    patchRequest(entry.id, { [field]: Math.round(value) });
-    changed += 1;
+    updates.push({ id: entry.id, fields: { [field]: rounded } });
   }
-  refreshPanel();
+  const changed = patchRequestsBatch(updates);
+  refreshPanel({ force: true });
   if (typeof toastr !== "undefined") {
     if (changed > 0) {
       toastr.success(`已修正 ${changed} 条记录`);
@@ -2919,6 +4299,13 @@ function handleBatchFix() {
       toastr.warning("没有匹配的记录");
     }
   }
+}
+function updatePriceBanner() {
+  const banner = document.getElementById("tm-price-banner");
+  if (!banner) {
+    return;
+  }
+  banner.classList.toggle("tm-hidden", getPriceMeta().count > 0);
 }
 function updatePriceStatus() {
   const element = document.getElementById("tm-price-status");
@@ -2984,48 +4371,78 @@ function modelPriceTooltip(priced) {
   lines.push(`缓存写：${cacheWrite}`);
   return lines.join("\n");
 }
-function metricsHtml(totals) {
-  return `
-        <span class="tm-metric">⬇️ <b>${formatNumber(totals.input)}</b></span>
-        <span class="tm-metric">⬆️ <b>${formatNumber(totals.output)}</b></span>
-        <span class="tm-metric">💾 <b>${formatNumber(totals.cached)}</b></span>
-        <span class="tm-metric">📈 <b>${formatCacheRate(totals.cached, totals.input)}</b></span>`;
+function cacheHitRatio(cached, input) {
+  const total = Number(input);
+  const hit = Number(cached);
+  if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(hit) || hit <= 0) {
+    return 0;
+  }
+  return Math.min(100, hit / total * 100);
 }
-function renderTotal(entries, rate, settings) {
+function metricsHtml(totals) {
+  const ratio = cacheHitRatio(totals.cached, totals.input);
+  const cachedClass = totals.cached > 0 ? " tm-metric-cache" : " tm-metric-dim";
+  const rateClass = ratio >= 50 ? " tm-metric-good" : ratio > 0 ? " tm-metric-cache" : " tm-metric-dim";
+  const write = totals.cacheWrite > 0 ? `<span class="tm-metric tm-metric-write" title="缓存写入"><span class="tm-k">缓写</span><b>${formatNumber(totals.cacheWrite)}</b></span>` : "";
+  return `
+        <span class="tm-metric" title="输入 token"><span class="tm-k">入</span><b>${formatNumber(totals.input)}</b></span>
+        <span class="tm-metric" title="输出 token"><span class="tm-k">出</span><b>${formatNumber(totals.output)}</b></span>
+        <span class="tm-metric${cachedClass}" title="缓存命中 token"><span class="tm-k">缓读</span><b>${formatNumber(totals.cached)}</b></span>
+        ${write}
+        <span class="tm-metric${rateClass}" title="缓存命中率"><span class="tm-k">命中</span><b>${formatCacheRate(totals.cached, totals.input)}</b></span>`;
+}
+function renderTotal(entries, pricedById, rate) {
   const container = document.getElementById("tm-total");
   if (!container) {
     return;
   }
   const totals = sumTokens(entries);
-  const priced = sumRecordsCost(entries, rate, settings);
+  const priced = sumRecordsCost(entries, pricedById);
   const costText = priced.cost === null ? "—" : formatCost(priced.cost, rate);
+  const ratio = cacheHitRatio(totals.cached, totals.input);
+  const warn = priced.unknownCount > 0 ? `<span class="tm-unpriced-warn" title="有 ${priced.unknownCount} 条非零请求未匹配到模型费率，未计入总花费">${priced.unknownCount}条未计价</span>` : "";
   container.innerHTML = `
         <div class="tm-total-card">
-            <span class="tm-total-cost">💰 ${costText}</span>
-            <span class="tm-total-calls">📦 <b>${totals.calls}</b> 次</span>
-            <span class="tm-total-tokens">🧮 <b>${formatNumber(totals.input + totals.output)}</b> tokens</span>
-            <span class="tm-metrics tm-total-metrics">${metricsHtml(totals)}</span>
+            <div class="tm-total-top">
+                <div class="tm-total-primary">
+                    <span class="tm-total-cost">${costText}</span>
+                    ${warn}
+                </div>
+                <div class="tm-total-meta">
+                    <span><b>${totals.calls}</b> 次</span>
+                    <span class="tm-sep">·</span>
+                    <span><b>${formatNumber(totals.input + totals.output)}</b> tok</span>
+                </div>
+            </div>
+            <div class="tm-metrics tm-total-metrics">${metricsHtml(totals)}</div>
+            <div class="tm-cache-bar" title="总缓存命中率 ${formatCacheRate(totals.cached, totals.input)}"><div class="tm-cache-bar-fill" style="width:${ratio.toFixed(1)}%"></div></div>
         </div>`;
 }
-function renderCategories(entries, rate, settings) {
+function renderCategories(entries, pricedById, rate) {
   const container = document.getElementById("tm-cats");
   if (!container) {
     return;
   }
   container.innerHTML = KIND_ORDER.map((kind) => {
-    const own = entries.filter((entry) => entry.kind === kind);
+    const own = entries.filter((entry) => (entry.kind in KIND_META ? entry.kind : "other") === kind);
     const totals = sumTokens(own);
-    const priced = sumRecordsCost(own, rate, settings);
+    const priced = sumRecordsCost(own, pricedById);
     const costText = priced.cost === null ? "—" : formatCost(priced.cost, rate);
     const meta2 = KIND_META[kind];
+    const ratio = cacheHitRatio(totals.cached, totals.input);
+    const warn = priced.unknownCount > 0 ? `<span class="tm-cat-warn" title="有 ${priced.unknownCount} 条请求未匹配到模型费率">${priced.unknownCount}条未计价</span>` : "";
     return `
-            <div class="tm-cat-card">
+            <div class="tm-cat-card tm-accent-${kind}" data-kind="${kind}" title="点击查看「${meta2.label}」流水">
                 <div class="tm-cat-head">
-                    <span class="tm-cat-name">${meta2.emoji} ${meta2.label}</span>
+                    <span class="tm-cat-name"><span class="tm-dot tm-dot-${kind}"></span>${meta2.label}</span>
                     <span class="tm-cat-cost">${costText}</span>
                 </div>
-                <div class="tm-cat-sub">📦 ${totals.calls} 次</div>
+                <div class="tm-cat-sub">
+                    <span><b>${totals.calls}</b> 次 · <b>${formatNumber(totals.input + totals.output)}</b> tok</span>
+                    ${warn}
+                </div>
                 <div class="tm-metrics tm-metrics-mini">${metricsHtml(totals)}</div>
+                <div class="tm-cache-bar"><div class="tm-cache-bar-fill" style="width:${ratio.toFixed(1)}%"></div></div>
             </div>`;
   }).join("");
 }
@@ -3042,17 +4459,17 @@ function renderFilters(entries, settings) {
     const kind = entry.kind in KIND_META ? entry.kind : "other";
     counts[kind] += 1;
   }
-  const chip = (kind, emoji, label, count) => {
+  const chip = (kind, label, count) => {
     const isActive = kind === "all" ? !settings.requestFilter : settings.requestFilter === kind;
-    const check = isActive && kind !== "all" ? '<span class="tm-filter-check">✓</span>' : "";
-    return `<button type="button" class="tm-filter-chip${isActive ? " tm-active" : ""}" data-kind="${kind}"><span class="tm-filter-label">${emoji} ${label}</span><span class="tm-filter-count">${count}</span>${check}</button>`;
+    const dot = kind === "all" ? "" : `<span class="tm-dot tm-dot-${kind}"></span>`;
+    return `<button type="button" class="tm-filter-chip tm-chip-${kind}${isActive ? " tm-active" : ""}" data-kind="${kind}">${dot}<span class="tm-filter-label">${label}</span><span class="tm-filter-count">${count}</span></button>`;
   };
   container.innerHTML = [
-    chip("all", "🗂", "全部", counts.all),
-    ...KIND_ORDER.map((kind) => chip(kind, KIND_META[kind].emoji, KIND_META[kind].short, counts[kind]))
+    chip("all", "全部", counts.all),
+    ...KIND_ORDER.map((kind) => chip(kind, KIND_META[kind].short, counts[kind]))
   ].join("");
 }
-function updateFilterStatus(filter, count) {
+function updateFilterStatus(filter, filteredEntries, pricedById, rate) {
   const element = document.getElementById("tm-filter-status");
   if (!element) {
     return;
@@ -3063,110 +4480,187 @@ function updateFilterStatus(filter, count) {
     return;
   }
   const meta2 = KIND_META[filter];
+  const totals = sumTokens(filteredEntries);
+  const priced = sumRecordsCost(filteredEntries, pricedById);
+  const costText = priced.cost === null ? "—" : formatCost(priced.cost, rate);
   element.classList.remove("tm-hidden");
-  element.innerHTML = `<span class="tm-filter-status-text">🔍 已筛选：${meta2.emoji} ${meta2.label}（${count} 条）</span><button type="button" class="tm-filter-clear" title="清除筛选">✕ 清除</button>`;
+  element.innerHTML = `<span class="tm-filter-status-text"><span class="tm-dot tm-dot-${filter}"></span><b>${meta2.label}</b> · ${filteredEntries.length} 条 · ${formatNumber(totals.input + totals.output)} tok · <b>${costText}</b></span><button type="button" class="tm-filter-clear" title="清除筛选">清除</button>`;
 }
-function renderRequests() {
+function buildRequestEditorHtml(entry) {
+  const kind = entry.kind in KIND_META ? entry.kind : "other";
+  const kindOptions = KIND_ORDER.map((key) => `<option value="${key}"${key === kind ? " selected" : ""}>${KIND_META[key].label}</option>`).join("");
+  return `
+        <div class="tm-request-editor">
+            <label class="tm-edit-field">分类
+                <select class="text_pole tm-edit-kind">${kindOptions}</select>
+            </label>
+            <label class="tm-edit-field">模型名
+                <input class="text_pole tm-edit-model" type="text" placeholder="留空 = 未知" value="${escapeHtml2(entry.model || "")}" spellcheck="false">
+            </label>
+            <label class="tm-edit-field">输入
+                <input class="text_pole tm-edit-input" type="number" min="0" step="1" placeholder="未知" value="${entry.input ?? ""}">
+            </label>
+            <label class="tm-edit-field">输出
+                <input class="text_pole tm-edit-output" type="number" min="0" step="1" placeholder="未知" value="${entry.output ?? ""}">
+            </label>
+            <label class="tm-edit-field">缓存命中
+                <input class="text_pole tm-edit-cached" type="number" min="0" step="1" value="${entry.cachedInput ?? 0}">
+            </label>
+            <label class="tm-edit-field">缓存写入
+                <input class="text_pole tm-edit-cache-write" type="number" min="0" step="1" value="${entry.cacheWriteInput ?? 0}">
+            </label>
+            <div class="tm-edit-actions">
+                <button type="button" class="tm-edit-btn tm-edit-del" data-action="edit-delete" title="删除这条请求记录">删除</button>
+                <span class="tm-edit-hint">留空 = 未知</span>
+                <button type="button" class="tm-edit-btn" data-action="edit-cancel">取消</button>
+                <button type="button" class="tm-edit-btn tm-edit-save" data-action="edit-save">保存</button>
+            </div>
+        </div>`;
+}
+function closeActiveRequestEditor() {
+  editingRequestId = null;
+  const container = document.getElementById("tm-requests");
+  container?.querySelectorAll?.(".tm-request-editor").forEach((el) => el.remove());
+}
+function openRequestEditor(card, entry) {
+  closeActiveRequestEditor();
+  if (!card || !entry) {
+    return;
+  }
+  editingRequestId = entry.id;
+  const wrapper = document.createElement("div");
+  wrapper.innerHTML = buildRequestEditorHtml(entry).trim();
+  const editor = wrapper.firstElementChild;
+  if (editor) {
+    card.appendChild(editor);
+  }
+}
+function renderRequests(all, pricedById, rate, settings) {
   const container = document.getElementById("tm-requests");
   if (!container) {
     return;
   }
-  const settings = getSettings();
-  const rate = Number(settings.rate) || 1;
   const filter = settings.requestFilter;
-  const all = listRequests();
   const entries = filter ? all.filter((entry) => (entry.kind in KIND_META ? entry.kind : "other") === filter) : all;
-  updateFilterStatus(filter, entries.length);
+  updateFilterStatus(filter, entries, pricedById, rate);
+  if (editingRequestId !== null && typeof container.querySelector === "function" && container.querySelector(".tm-request-editor:focus-within")) {
+    return;
+  }
   if (entries.length === 0) {
-    container.innerHTML = `<div class="tm-empty">${filter ? "🔍 该分类暂无请求记录" : "✨ 本聊天暂无请求记录"}</div>`;
+    editingRequestId = null;
+    container.innerHTML = `<div class="tm-empty">${filter ? "该分类暂无请求记录" : "本聊天暂无请求记录"}</div>`;
     return;
   }
   const regenCounter = /* @__PURE__ */ new Map();
-  const rows = entries.map((entry) => {
+  const decorated = entries.map((entry) => {
     const kind = entry.kind in KIND_META ? entry.kind : "other";
-    const meta2 = KIND_META[kind];
     const floorKnown = Number.isInteger(entry.floor);
     let regen = "";
     if (kind === "main" && floorKnown) {
       const seen = (regenCounter.get(entry.floor) ?? 0) + 1;
       regenCounter.set(entry.floor, seen);
       if (seen > 1) {
-        regen = `<span class="tm-regen">↻${seen}</span>`;
+        regen = `<span class="tm-regen" title="本楼第 ${seen} 次生成">↻${seen}</span>`;
       }
     }
-    const priced = recordCost(entry, rate, settings);
+    return { entry, kind, floorKnown, regen };
+  }).reverse();
+  const visible = decorated.slice(0, visibleRequestLimit);
+  const remaining = decorated.length - visible.length;
+  const rows = visible.map(({ entry, kind, floorKnown, regen }) => {
+    const meta2 = KIND_META[kind];
+    const priced = pricedById.get(entry.id) ?? { found: false };
     const costText = priced.found ? formatCost(priced.cost, rate) : "—";
     const costTitle = !priced.found ? "未能在价格库中匹配到模型，无法计价" : priced.redirectedFrom ? `按 ${priced.pricingModel} 计价（已从 ${priced.redirectedFrom} 重定向）` : priced.source === "captured" ? entry.model || "" : `按 ${priced.pricingModel} 计价${entry.model ? `（请求模型：${entry.model}）` : ""}`;
-    const floorText = floorKnown ? `${entry.floor}楼` : "未归层";
+    const floorText = floorKnown ? `#${entry.floor}` : "未归层";
     const modelText = entry.model || "—";
     const modelTitle = priced.found ? modelPriceTooltip(priced) : `${modelText}（未匹配到价格库，无法计价）`;
     const input = entry.input ?? 0;
     const cached = entry.cachedInput ?? 0;
+    const cacheWrite = entry.cacheWriteInput ?? 0;
+    const ratio = cacheHitRatio(cached, input);
+    const cachedClass = cached > 0 ? " tm-metric-cache" : " tm-metric-dim";
+    const rateClass = ratio >= 50 ? " tm-metric-good" : ratio > 0 ? " tm-metric-cache" : " tm-metric-dim";
+    const writeHtml = cacheWrite > 0 ? `<span class="tm-metric tm-metric-write" title="缓存写入"><span class="tm-k">缓写</span><b>${formatNumber(cacheWrite)}</b></span>` : "";
+    const editorHtml = editingRequestId === entry.id ? buildRequestEditorHtml(entry) : "";
     return `
-            <div class="tm-request" data-floor="${floorKnown ? entry.floor : ""}" data-id="${entry.id}">
+            <div class="tm-request tm-accent-${kind}" data-floor="${floorKnown ? entry.floor : ""}" data-id="${entry.id}">
                 <div class="tm-request-head">
-                    <span class="tm-request-kind"><span class="tm-badge tm-badge-${kind}">${meta2.emoji} ${meta2.short}</span><span class="tm-request-floor">📍 ${floorText}${regen}</span></span>
+                    <span class="tm-request-kind">
+                        <span class="tm-badge tm-badge-${kind}">${meta2.short}</span>
+                        <span class="tm-request-floor${floorKnown ? "" : " tm-floor-none"}" title="${floorKnown ? `点击跳转到第 ${entry.floor} 楼` : "未能归属到具体楼层"}">${floorText}</span>${regen}
+                    </span>
                     <span class="tm-request-head-right">
-                        <span class="tm-request-time">🕐 ${formatRequestTime(entry.ts)}</span>
-                        <button type="button" class="tm-row-edit" data-action="edit" title="编辑这条记录的 token 数值">✏️</button>
+                        <span class="tm-request-time">${formatRequestTime(entry.ts)}</span>
+                        <button type="button" class="tm-row-edit" data-action="edit" title="编辑或删除这条记录" aria-label="编辑">${ICONS.edit}</button>
                     </span>
                 </div>
                 <div class="tm-metrics tm-request-metrics">
-                    <span class="tm-metric">⬇️ <b>${entry.input === null ? "—" : formatNumber(entry.input)}</b></span>
-                    <span class="tm-metric">⬆️ <b>${entry.output === null ? "—" : formatNumber(entry.output)}</b></span>
-                    <span class="tm-metric">💾 <b>${formatNumber(cached)}</b></span>
-                    <span class="tm-metric">📈 <b>${formatCacheRate(cached, input)}</b></span>
+                    <span class="tm-metric" title="输入 token"><span class="tm-k">入</span><b>${entry.input === null ? "—" : formatNumber(entry.input)}</b></span>
+                    <span class="tm-metric" title="输出 token"><span class="tm-k">出</span><b>${entry.output === null ? "—" : formatNumber(entry.output)}</b></span>
+                    <span class="tm-metric${cachedClass}" title="缓存命中 token"><span class="tm-k">缓读</span><b>${formatNumber(cached)}</b></span>
+                    ${writeHtml}
+                    <span class="tm-metric${rateClass}" title="缓存命中率"><span class="tm-k">命中</span><b>${formatCacheRate(cached, input)}</b></span>
                 </div>
                 <div class="tm-request-foot">
-                    <span class="tm-request-model" title="${escapeHtml2(modelTitle)}">🤖 ${escapeHtml2(modelText)}</span>
-                    <span class="tm-request-cost" title="${escapeHtml2(costTitle)}">💲 ${costText}</span>
+                    <span class="tm-request-model" title="${escapeHtml2(modelTitle)}">${escapeHtml2(modelText)}</span>
+                    <span class="tm-request-cost${priced.found ? "" : " tm-cost-unknown"}" title="${escapeHtml2(costTitle)}">${costText}</span>
                 </div>
-                <div class="tm-request-editor tm-hidden">
-                    <label class="tm-edit-field">输入
-                        <input class="text_pole tm-edit-input" type="number" min="0" step="1" placeholder="未知" value="${entry.input ?? ""}">
-                    </label>
-                    <label class="tm-edit-field">输出
-                        <input class="text_pole tm-edit-output" type="number" min="0" step="1" placeholder="未知" value="${entry.output ?? ""}">
-                    </label>
-                    <label class="tm-edit-field">缓存命中
-                        <input class="text_pole tm-edit-cached" type="number" min="0" step="1" value="${entry.cachedInput ?? 0}">
-                    </label>
-                    <label class="tm-edit-field">缓存写入
-                        <input class="text_pole tm-edit-cache-write" type="number" min="0" step="1" value="${entry.cacheWriteInput ?? 0}">
-                    </label>
-                    <div class="tm-edit-actions">
-                        <span class="tm-edit-hint">留空 = 未知</span>
-                        <button type="button" class="tm-edit-btn tm-edit-save" data-action="edit-save">保存</button>
-                        <button type="button" class="tm-edit-btn" data-action="edit-cancel">取消</button>
-                    </div>
-                </div>
+                ${editorHtml}
             </div>`;
-  }).reverse();
+  });
+  if (remaining > 0) {
+    rows.push(`
+            <div class="tm-load-more">
+                <button type="button" class="tm-load-more-btn" data-action="load-more">显示更多（剩余 ${remaining} 条）</button>
+                <button type="button" class="tm-load-more-btn" data-action="load-all">全部显示</button>
+            </div>`);
+  }
   container.innerHTML = rows.join("");
 }
-function bindRequestEvents(panel) {
+function bindRequestEvents() {
   const container = document.getElementById("tm-requests");
   if (!container) {
     return;
   }
   container.addEventListener("click", (event) => {
+    const actionEl = event.target.closest("[data-action]");
+    const action = actionEl?.dataset.action;
+    if (action === "load-more") {
+      visibleRequestLimit += REQUEST_PAGE_SIZE;
+      refreshPanel({ force: true });
+      return;
+    }
+    if (action === "load-all") {
+      visibleRequestLimit = Number.MAX_SAFE_INTEGER;
+      refreshPanel({ force: true });
+      return;
+    }
     const card = event.target.closest(".tm-request");
     if (!card) {
       return;
     }
-    const action = event.target.closest("[data-action]")?.dataset.action;
     if (action === "edit") {
-      const editor = card.querySelector(".tm-request-editor");
-      editor?.classList.toggle("tm-hidden");
+      const id = Number(card.getAttribute("data-id"));
+      if (editingRequestId === id) {
+        closeActiveRequestEditor();
+      } else {
+        const entry = latestEntriesById.get(id) ?? listRequests().find((item) => item.id === id);
+        openRequestEditor(card, entry);
+      }
       event.stopPropagation();
       return;
     }
     if (action === "edit-cancel") {
-      card.querySelector(".tm-request-editor")?.classList.add("tm-hidden");
+      closeActiveRequestEditor();
       return;
     }
     if (action === "edit-save") {
       saveRequestEdits(card);
+      return;
+    }
+    if (action === "edit-delete") {
+      handleDeleteRequest(card, actionEl);
       return;
     }
     if (event.target.closest(".tm-request-editor")) {
@@ -3177,6 +4671,24 @@ function bindRequestEvents(panel) {
       scrollChatToFloor(floor);
     }
   });
+}
+function handleDeleteRequest(card, button) {
+  const id = Number(card.getAttribute("data-id"));
+  if (!Number.isFinite(id)) {
+    return;
+  }
+  if (button.dataset.confirm !== "1") {
+    button.dataset.confirm = "1";
+    button.textContent = "确认删除？";
+    button.classList.add("tm-edit-del-confirm");
+    return;
+  }
+  editingRequestId = null;
+  const removed = deleteRequest(id);
+  refreshPanel({ force: true });
+  if (removed && typeof toastr !== "undefined") {
+    toastr.success("已删除该条记录");
+  }
 }
 function readEditedCount(input, { allowNull = false } = {}) {
   const raw = String(input?.value ?? "").trim();
@@ -3194,6 +4706,8 @@ function saveRequestEdits(card) {
   if (!Number.isFinite(id)) {
     return;
   }
+  const kind = card.querySelector(".tm-edit-kind")?.value;
+  const model = String(card.querySelector(".tm-edit-model")?.value ?? "").trim();
   const input = readEditedCount(card.querySelector(".tm-edit-input"), { allowNull: true });
   const output = readEditedCount(card.querySelector(".tm-edit-output"), { allowNull: true });
   const cachedInput = readEditedCount(card.querySelector(".tm-edit-cached"));
@@ -3204,8 +4718,13 @@ function saveRequestEdits(card) {
     }
     return;
   }
-  patchRequest(id, { input, output, cachedInput, cacheWriteInput });
-  refreshPanel();
+  const fields = { model, input, output, cachedInput, cacheWriteInput };
+  if (kind && kind in KIND_META) {
+    fields.kind = kind;
+  }
+  editingRequestId = null;
+  patchRequest(id, fields);
+  refreshPanel({ force: true });
   if (typeof toastr !== "undefined") {
     toastr.success("该条记录已更新");
   }
@@ -3237,18 +4756,33 @@ function scrollChatToFloor(floor) {
     scroller = scroller.parentElement;
   }
 }
-function refreshPanel() {
+function refreshPanel({ resetPage = false, force = false } = {}) {
+  if (resetPage) {
+    visibleRequestLimit = REQUEST_PAGE_SIZE;
+    editingRequestId = null;
+  }
   const panel = document.getElementById(PANEL_ID);
   if (!panel) {
     return;
   }
+  if (!force && (panel.classList.contains("tm-hidden") || panel.classList.contains("tm-collapsed"))) {
+    panelDirty = true;
+    return;
+  }
+  panelDirty = false;
   const settings = getSettings();
   const rate = Number(settings.rate) || 1;
   const entries = listRequests();
-  renderTotal(entries, rate, settings);
-  renderCategories(entries, rate, settings);
-  renderFilters(entries, settings);
-  renderRequests();
+  latestEntriesById = new Map(entries.map((entry) => [entry.id, entry]));
+  const pricedById = priceAllEntries(entries, rate, settings);
+  updatePriceBanner();
+  renderTotal(entries, pricedById, rate);
+  if (settings.activeTab === "summary") {
+    renderCategories(entries, pricedById, rate);
+  } else {
+    renderFilters(entries, settings);
+    renderRequests(entries, pricedById, rate, settings);
+  }
   updatePriceStatus();
 }
 function setPanelVisible(visible, { persist = true } = {}) {
@@ -3274,6 +4808,14 @@ function setPanelVisible(visible, { persist = true } = {}) {
   }
   if (visible) {
     refreshPanel();
+    applySavedSize(panel);
+    applySavedPosition(panel);
+    fitPanelToViewport(panel);
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => fitPanelToViewport(panel));
+    }
+  } else {
+    closeExportMenu();
   }
 }
 function togglePanel() {
@@ -3282,19 +4824,25 @@ function togglePanel() {
   setPanelVisible(!currentlyVisible);
 }
 function applySavedPosition(panel) {
-  const position = getSettings().panelPosition;
-  if (position && Number.isFinite(position.x) && Number.isFinite(position.y)) {
-    panel.style.left = `${position.x}px`;
-    panel.style.top = `${position.y}px`;
+  const { position } = getEffectiveSavedLayout();
+  const resolved = resolveSavedPosition(position, panel);
+  if (resolved) {
+    panel.style.left = `${resolved.x}px`;
+    panel.style.top = `${resolved.y}px`;
     panel.style.right = "auto";
     panel.style.bottom = "auto";
   }
 }
 function applySavedSize(panel) {
-  const size = getSettings().panelSize;
+  const { size } = getEffectiveSavedLayout();
   if (size && Number.isFinite(size.w) && Number.isFinite(size.h)) {
-    panel.style.width = `${clampSize(size.w, MIN_PANEL_WIDTH, window.innerWidth - 20)}px`;
-    panel.style.height = `${clampSize(size.h, MIN_PANEL_HEIGHT, window.innerHeight * 0.95)}px`;
+    const vp = getViewportSize();
+    const maxW = Math.max(200, vp.width - VIEWPORT_MARGIN * 2);
+    const maxH = Math.max(160, vp.height - VIEWPORT_MARGIN * 2);
+    const minW = Math.min(MIN_PANEL_WIDTH, maxW);
+    const minH = Math.min(MIN_PANEL_HEIGHT, maxH);
+    panel.style.width = `${Math.round(clampSize(size.w, minW, maxW))}px`;
+    panel.style.height = `${Math.round(clampSize(size.h, minH, maxH))}px`;
     panel.classList.add("tm-resized");
   }
 }
@@ -3304,14 +4852,15 @@ function mountPanel() {
   }
   bound = true;
   addMenuEntry();
+  registerSlashCommand();
   applyClassification();
   for (const panel2 of document.querySelectorAll(`#${PANEL_ID}`)) {
     panel2.remove();
   }
   const panel = buildPanelSkeleton();
   document.body.appendChild(panel);
-  applySavedPosition(panel);
   applySavedSize(panel);
+  applySavedPosition(panel);
   if (getSettings().collapsed) {
     panel.classList.add("tm-collapsed");
   }
@@ -3320,10 +4869,13 @@ function mountPanel() {
 }
 function unmountPanel() {
   bound = false;
-  for (const combo of combos) {
-    combo.destroy();
-  }
-  combos = [];
+  editingRequestId = null;
+  panelDirty = false;
+  settingsDirty = false;
+  latestEntriesById.clear();
+  clearWindowListeners();
+  unregisterSlashCommand();
+  destroyCombos();
   document.getElementById(PANEL_ID)?.remove();
   document.getElementById(MENU_ID)?.remove();
   document.getElementById(FAB_ID)?.remove();
@@ -3331,6 +4883,7 @@ function unmountPanel() {
 
 // src/index.js
 var started = false;
+var appReady = false;
 var subscriptions = [];
 function ctx5() {
   return globalThis.SillyTavern?.getContext();
@@ -3351,14 +4904,31 @@ function resolveMessageIndex(data) {
 }
 var pendingMainRequest = null;
 var lastMainCapture = null;
+function isSameCaptureChat(capture) {
+  const context = ctx5();
+  if (!context || !capture) {
+    return false;
+  }
+  if (capture.chatRef && context.chat !== capture.chatRef) {
+    return false;
+  }
+  if (capture.chatId !== void 0 && context.chatId !== capture.chatId) {
+    return false;
+  }
+  return true;
+}
 function beginMainRequest(generateData) {
+  const context = ctx5();
   const capture = {
     ts: Date.now(),
     counted: countRequestTokens(generateData),
     usage: null,
+    model: "",
     awaitingFetch: true,
     entry: null,
-    message: null
+    message: null,
+    chatRef: context?.chat ?? null,
+    chatId: context?.chatId
   };
   pendingMainRequest = capture;
   lastMainCapture = capture;
@@ -3381,18 +4951,34 @@ function claimMainFetch() {
 }
 async function deliverMainUsage({ usage, model, request } = {}) {
   const capture = lastMainCapture;
-  if (!capture) {
+  if (!capture || !isSameCaptureChat(capture)) {
     return;
+  }
+  const capturedModel = typeof model === "string" ? model.trim() : "";
+  if (capturedModel && !capture.model) {
+    capture.model = capturedModel;
   }
   if (request && typeof request === "object" && !capture.wireCounted) {
     capture.wireCounted = countRequestTokens(request);
   }
   const tokens = extractUsageTokens(usage);
   if (!tokens || tokens.input === null && tokens.output === null) {
-    if (capture.wireCounted && capture.entry) {
-      const wireInput = await capture.wireCounted;
-      if (wireInput !== null && capture.entry.input !== wireInput) {
-        patchRequest(capture.entry.id, { input: wireInput });
+    if (capture.entry) {
+      const fields = {};
+      if (capture.wireCounted) {
+        const wireInput = await capture.wireCounted;
+        if (!isSameCaptureChat(capture)) {
+          return;
+        }
+        if (wireInput !== null && capture.entry.input !== wireInput) {
+          fields.input = wireInput;
+        }
+      }
+      if (!capture.entry.model && capturedModel) {
+        fields.model = capturedModel;
+      }
+      if (Object.keys(fields).length > 0) {
+        patchRequest(capture.entry.id, fields);
         refreshPanel();
       }
     }
@@ -3403,9 +4989,9 @@ async function deliverMainUsage({ usage, model, request } = {}) {
     output: tokens.output,
     cachedInput: tokens.cachedInput,
     cacheWriteInput: tokens.cacheWriteInput,
-    model: typeof model === "string" ? model : ""
+    model: capturedModel
   };
-  if (capture.entry) {
+  if (capture.entry && isSameCaptureChat(capture)) {
     const fields = {
       cachedInput: tokens.cachedInput,
       cacheWriteInput: tokens.cacheWriteInput
@@ -3415,6 +5001,9 @@ async function deliverMainUsage({ usage, model, request } = {}) {
     }
     if (tokens.output !== null) {
       fields.output = tokens.output;
+    }
+    if (!capture.entry.model && capturedModel) {
+      fields.model = capturedModel;
     }
     patchRequest(capture.entry.id, fields);
     if (capture.message) {
@@ -3459,7 +5048,7 @@ async function finalizeMainRequest({ text, model, message }, index) {
   const entry = appendRequest({
     kind: "main",
     floor: Number.isInteger(index) ? index : null,
-    model: model || usage?.model || "",
+    model: model || usage?.model || capture.model || "",
     input,
     output,
     cachedInput,
@@ -3476,7 +5065,6 @@ async function onMessageSent(data) {
     return;
   }
   await updateMessageTokens(message);
-  refreshPanel();
 }
 async function onMessageReceived(data) {
   const message = resolveMessage(data);
@@ -3514,9 +5102,11 @@ async function onMessageSwiped(data) {
   refreshPanel();
 }
 function onChatChanged() {
+  pendingMainRequest = null;
+  lastMainCapture = null;
   updateChatSummary();
   rescanAuxFrames();
-  refreshPanel();
+  refreshPanel({ resetPage: true });
 }
 function onGenerationStopped() {
   discardPendingMainRequest();
@@ -3535,7 +5125,10 @@ function registerEvents() {
   if (!eventSource || !eventTypes || subscriptions.length) {
     return;
   }
-  subscribe(eventSource, eventTypes.APP_READY, () => mountPanel());
+  subscribe(eventSource, eventTypes.APP_READY, () => {
+    appReady = true;
+    mountPanel();
+  });
   subscribe(eventSource, eventTypes.GENERATE_AFTER_DATA, onGenerateAfterData);
   subscribe(eventSource, eventTypes.MESSAGE_SENT, onMessageSent);
   subscribe(eventSource, eventTypes.MESSAGE_RECEIVED, onMessageReceived);
@@ -3553,6 +5146,15 @@ function unregisterEvents() {
   }
   subscriptions = [];
 }
+function isHostUiReady() {
+  if (appReady) {
+    return true;
+  }
+  if (typeof document === "undefined") {
+    return false;
+  }
+  return Boolean(document.getElementById("extensionsMenu") || document.getElementById("chat"));
+}
 function start() {
   if (started) {
     return;
@@ -3561,9 +5163,12 @@ function start() {
   initTokenTracking();
   globalThis.__tokenMonitorClaimMainFetch = claimMainFetch;
   globalThis.__tokenMonitorDeliverMainUsage = deliverMainUsage;
-  installAuxFetchInterceptor();
-  void loadCached();
+  installAuxFetchInterceptor({ onRecordUpdated: () => refreshPanel() });
+  void loadCached().then(() => refreshPanel());
   registerEvents();
+  if (isHostUiReady()) {
+    mountPanel();
+  }
 }
 function stop() {
   if (!started) {

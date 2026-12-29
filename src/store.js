@@ -17,7 +17,7 @@
  * persisted to disk together with the chat.
  */
 
-import { countTextAsync } from './tokens.js';
+import { countTextAsync, countTokensCached } from './tokens.js';
 
 export const DATA_KEY = 'token_monitor';
 export const UNATTRIBUTED_KEY = 'token_monitor_unattributed';
@@ -26,6 +26,7 @@ export const REQUESTS_KEY = 'token_monitor_requests';
 const SCHEMA_VERSION = 2;
 const SAVE_DEBOUNCE_MS = 1500;
 const AUX_CATEGORIES = ['plot', 'fill', 'other'];
+const VALID_KINDS = new Set(['main', ...AUX_CATEGORIES]);
 
 const PLOT_MATCH_RETRIES = 40;
 const PLOT_MATCH_INTERVAL_MS = 1000;
@@ -36,6 +37,20 @@ let saveTimer = null;
 
 function ctx() {
     return globalThis.SillyTavern?.getContext();
+}
+
+function isSameChat(originChat, originChatId) {
+    const context = ctx();
+    if (!context) {
+        return false;
+    }
+    if (originChat && context.chat !== originChat) {
+        return false;
+    }
+    if (originChatId !== undefined && context.chatId !== originChatId) {
+        return false;
+    }
+    return true;
 }
 
 function delay(ms) {
@@ -206,11 +221,183 @@ export function appendRequest(record) {
     return entry;
 }
 
-/** Patch fields of an existing request record (e.g. late floor attribution). */
-export function patchRequest(id, fields) {
-    const entry = getRequestLog().find(item => toNumber(item.id) === toNumber(id));
-    if (!entry || !fields) {
-        return null;
+function adjustCategoryTotals(category, model, deltaInput, deltaOutput, deltaCalls = 0) {
+    if (!category || typeof category !== 'object') {
+        return;
+    }
+    category.calls = Math.max(0, toNumber(category.calls) + deltaCalls);
+    category.input = Math.max(0, toNumber(category.input) + deltaInput);
+    category.output = Math.max(0, toNumber(category.output) + deltaOutput);
+
+    const key = model || '';
+    if (key && category.byModel && category.byModel[key]) {
+        const entry = category.byModel[key];
+        entry.calls = Math.max(0, toNumber(entry.calls) + deltaCalls);
+        entry.input = Math.max(0, toNumber(entry.input) + deltaInput);
+        entry.output = Math.max(0, toNumber(entry.output) + deltaOutput);
+        if (entry.calls === 0 && entry.input === 0 && entry.output === 0) {
+            delete category.byModel[key];
+        }
+    }
+}
+
+function removeAuxFromSnapshot(kind, floor, model, input, output) {
+    if (!AUX_CATEGORIES.includes(kind)) {
+        return;
+    }
+    const context = ctx();
+    const chat = context?.chat ?? [];
+
+    if (Number.isInteger(floor)) {
+        const message = chat[floor];
+        const existing = isTrackable(message) ? getMessageTokens(message) : null;
+        if (existing?.aux?.[kind]) {
+            adjustCategoryTotals(existing.aux[kind], model, -toNumber(input), -toNumber(output), -1);
+        }
+        return;
+    }
+
+    const bucket = context?.chatMetadata?.[UNATTRIBUTED_KEY];
+    if (bucket?.[kind]) {
+        adjustCategoryTotals(bucket[kind], model, -toNumber(input), -toNumber(output), -1);
+        if (typeof context.saveMetadataDebounced === 'function') {
+            context.saveMetadataDebounced();
+        }
+    }
+}
+
+function addAuxToSnapshot(kind, floor, model, input, output) {
+    if (!AUX_CATEGORIES.includes(kind)) {
+        return;
+    }
+    const chat = ctx()?.chat ?? [];
+    const record = { model: model || '', input: toNumber(input), output: toNumber(output) };
+    if (Number.isInteger(floor) && isTrackable(chat[floor])) {
+        addAuxToMessage(chat[floor], kind, record);
+        return;
+    }
+    addUnattributed(kind, record);
+}
+
+function syncFloorMainSnapshot(floor, changedFields = null) {
+    if (!Number.isInteger(floor)) {
+        return;
+    }
+    const chat = ctx()?.chat ?? [];
+    const message = chat[floor];
+    if (!isTrackable(message)) {
+        return;
+    }
+    const existing = getMessageTokens(message);
+    if (!existing) {
+        return;
+    }
+
+    const log = getRequestLog();
+    let lastMain = null;
+    for (let i = log.length - 1; i >= 0; i--) {
+        if (log[i].kind === 'main' && log[i].floor === floor) {
+            lastMain = log[i];
+            break;
+        }
+    }
+    if (!lastMain) {
+        return;
+    }
+    if (changedFields && lastMain !== changedFields.entry) {
+        return;
+    }
+
+    attach(message, buildData({
+        input: !changedFields || 'input' in changedFields.fields ? lastMain.input : existing.input,
+        output: !changedFields || 'output' in changedFields.fields ? lastMain.output : existing.output,
+        aux: existing.aux,
+        ts: existing.ts,
+    }));
+}
+
+/**
+ * Keep per-message snapshots (`message.extra.token_monitor`) and unattributed
+ * aux buckets in sync when a request log entry is patched.
+ */
+function syncSnapshotAfterPatch(entry, prev, fields) {
+    const kindChanged = prev.kind !== entry.kind;
+    const modelChanged = prev.model !== entry.model;
+    const countsChanged = ('input' in fields) || ('output' in fields);
+    if (!kindChanged && !modelChanged && !countsChanged) {
+        return;
+    }
+
+    if (kindChanged) {
+        if (AUX_CATEGORIES.includes(prev.kind)) {
+            removeAuxFromSnapshot(prev.kind, prev.floor, prev.model, prev.input, prev.output);
+        }
+        if (AUX_CATEGORIES.includes(entry.kind)) {
+            addAuxToSnapshot(entry.kind, entry.floor, entry.model, entry.input, entry.output);
+        }
+        if (prev.kind === 'main' || entry.kind === 'main') {
+            syncFloorMainSnapshot(entry.floor);
+            if (prev.floor !== entry.floor) {
+                syncFloorMainSnapshot(prev.floor);
+            }
+        }
+        return;
+    }
+
+    if (entry.kind === 'main') {
+        if (countsChanged) {
+            syncFloorMainSnapshot(entry.floor, { entry, fields });
+        }
+        return;
+    }
+
+    if (!AUX_CATEGORIES.includes(entry.kind)) {
+        return;
+    }
+
+    if (modelChanged) {
+        removeAuxFromSnapshot(prev.kind, prev.floor, prev.model, prev.input, prev.output);
+        addAuxToSnapshot(entry.kind, entry.floor, entry.model, entry.input, entry.output);
+        return;
+    }
+
+    const deltaInput = toNumber(entry.input) - toNumber(prev.input);
+    const deltaOutput = toNumber(entry.output) - toNumber(prev.output);
+    if (deltaInput === 0 && deltaOutput === 0) {
+        return;
+    }
+
+    const context = ctx();
+    const chat = context?.chat ?? [];
+    if (Number.isInteger(entry.floor)) {
+        const message = chat[entry.floor];
+        const existing = isTrackable(message) ? getMessageTokens(message) : null;
+        if (existing?.aux?.[entry.kind]) {
+            adjustCategoryTotals(existing.aux[entry.kind], prev.model, deltaInput, deltaOutput);
+        }
+        return;
+    }
+
+    const bucket = context?.chatMetadata?.[UNATTRIBUTED_KEY];
+    if (bucket?.[entry.kind]) {
+        adjustCategoryTotals(bucket[entry.kind], prev.model, deltaInput, deltaOutput);
+        if (typeof context.saveMetadataDebounced === 'function') {
+            context.saveMetadataDebounced();
+        }
+    }
+}
+
+function applyPatchToEntry(entry, fields) {
+    const prev = {
+        kind: entry.kind,
+        floor: entry.floor,
+        input: entry.input,
+        output: entry.output,
+        model: entry.model,
+    };
+
+    if ('kind' in fields && VALID_KINDS.has(fields.kind)) {
+        entry.kind = fields.kind;
     }
     if ('floor' in fields) {
         entry.floor = Number.isInteger(fields.floor) ? fields.floor : null;
@@ -234,8 +421,69 @@ export function patchRequest(id, fields) {
     if ('model' in fields && typeof fields.model === 'string') {
         entry.model = fields.model;
     }
+    syncSnapshotAfterPatch(entry, prev, fields);
+    return entry;
+}
+
+/** Patch fields of an existing request record (e.g. late floor attribution or manual edit). */
+export function patchRequest(id, fields) {
+    const entry = getRequestLog().find(item => toNumber(item.id) === toNumber(id));
+    if (!entry || !fields) {
+        return null;
+    }
+    applyPatchToEntry(entry, fields);
     scheduleSave();
     return entry;
+}
+
+/**
+ * Patch many request records in a single O(N) pass and schedule one save.
+ * @param {Array<{ id: number, fields: object }>} updates
+ * @returns {number} number of records updated
+ */
+export function patchRequestsBatch(updates) {
+    if (!Array.isArray(updates) || updates.length === 0) {
+        return 0;
+    }
+    const byId = new Map();
+    for (const item of getRequestLog()) {
+        byId.set(toNumber(item.id), item);
+    }
+    let changed = 0;
+    for (const update of updates) {
+        const entry = byId.get(toNumber(update?.id));
+        if (!entry || !update?.fields) {
+            continue;
+        }
+        applyPatchToEntry(entry, update.fields);
+        changed += 1;
+    }
+    if (changed > 0) {
+        scheduleSave();
+    }
+    return changed;
+}
+
+/**
+ * Delete one request record from the log and adjust the corresponding floor
+ * snapshot or unattributed bucket.
+ * @param {number} id
+ * @returns {boolean} true if a record was removed
+ */
+export function deleteRequest(id) {
+    const log = getRequestLog();
+    const index = log.findIndex(item => toNumber(item.id) === toNumber(id));
+    if (index === -1) {
+        return false;
+    }
+    const [removed] = log.splice(index, 1);
+    if (AUX_CATEGORIES.includes(removed.kind)) {
+        removeAuxFromSnapshot(removed.kind, removed.floor, removed.model, removed.input, removed.output);
+    } else if (removed.kind === 'main' && Number.isInteger(removed.floor)) {
+        syncFloorMainSnapshot(removed.floor);
+    }
+    scheduleSave();
+    return true;
 }
 
 /** Aggregate the request log: main totals plus per-kind aux usage. */
@@ -308,14 +556,17 @@ export async function updateMessageTokens(message, { input, output } = {}) {
 export async function recomputeChat() {
     const context = ctx();
     const chat = context?.chat ?? [];
+    const ownByFloor = new Map();
 
-    for (const message of chat) {
+    for (let i = 0; i < chat.length; i++) {
+        const message = chat[i];
         if (!isTrackable(message)) {
             continue;
         }
 
         const existing = getMessageTokens(message) ?? {};
-        const own = await countTextAsync(ownTextOf(message));
+        const own = await countTokensCached(ownTextOf(message));
+        ownByFloor.set(i, own);
         const isUser = message.is_user === true;
         const input = isUser ? own : (existing.input ?? null);
         const output = isUser ? 0 : own;
@@ -330,12 +581,8 @@ export async function recomputeChat() {
         }
     }
     for (const [floor, entry] of lastMainByFloor) {
-        const message = chat[floor];
-        if (!isTrackable(message)) {
-            continue;
-        }
-        const own = await countTextAsync(ownTextOf(message));
-        if (own !== null) {
+        const own = ownByFloor.get(floor);
+        if (own !== null && own !== undefined) {
             entry.output = own;
         }
     }
@@ -430,25 +677,34 @@ function findFillFloor(requestTexts) {
 
     // Plot data can live on either side of the chat; strip every plot block
     // from the quoted text before matching so only real message bodies remain.
-    const plotBlocks = [];
+    const uniquePlotBlocks = new Set();
     for (const message of chat) {
         if (!message) {
             continue;
         }
         if (typeof message.qrf_plot === 'string' && message.qrf_plot.length >= TEXT_MATCH_MIN_LENGTH) {
-            plotBlocks.push(message.qrf_plot);
+            uniquePlotBlocks.add(message.qrf_plot);
         }
         if (message.qrf_plot_tasks && typeof message.qrf_plot_tasks === 'object') {
             for (const value of Object.values(message.qrf_plot_tasks)) {
                 if (typeof value === 'string' && value.length >= TEXT_MATCH_MIN_LENGTH) {
-                    plotBlocks.push(value);
+                    uniquePlotBlocks.add(value);
                 }
             }
         }
     }
+    const plotBlocks = [...uniquePlotBlocks];
 
     const withoutPlot = plotBlocks.length
-        ? quoted.map(text => plotBlocks.reduce((out, block) => out.split(block).join(''), text))
+        ? quoted.map(text => {
+            let out = text;
+            for (const block of plotBlocks) {
+                if (block.length <= out.length && out.includes(block)) {
+                    out = out.split(block).join('');
+                }
+            }
+            return out;
+        })
         : quoted;
 
     for (let i = chat.length - 1; i >= 0; i--) {
@@ -541,6 +797,9 @@ function addUnattributed(category, record) {
 }
 
 async function recordPlotUsage(record) {
+    const originChat = ctx()?.chat ?? null;
+    const originChatId = ctx()?.chatId;
+
     // Only floors at/after the trigger may own the plot result; a match on an
     // older floor is a stale `qrf_plot` and must not steal the usage.
     const findMatch = () => {
@@ -553,8 +812,17 @@ async function recordPlotUsage(record) {
     if (!target && record.responseText) {
         for (let attempt = 0; attempt < PLOT_MATCH_RETRIES && !target; attempt++) {
             await delay(PLOT_MATCH_INTERVAL_MS);
+            // Switching chats mid-wait must abort so we never attribute a plot
+            // call from the old chat onto a floor of the newly opened chat.
+            if (!isSameChat(originChat, originChatId)) {
+                return;
+            }
             target = findMatch();
         }
+    }
+
+    if (!isSameChat(originChat, originChatId)) {
+        return;
     }
 
     if (!target) {

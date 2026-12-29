@@ -18,7 +18,10 @@
 import { countMsgTokens, countTokensCached, extractUsageTokens } from './tokens.js';
 import { recordAuxUsage, hasPlotMatch, appendRequest } from './store.js';
 
-const GENERATE_PATH = '/api/backends/chat-completions/generate';
+const GENERATE_PATHS = Object.freeze([
+    '/api/backends/chat-completions/generate',
+    '/api/backends/text-completions/generate',
+]);
 const FILL_WINDOW_TTL_MS = 120000;
 const PLOT_WINDOW_TTL_MS = 180000;
 const AUTOCARD_RETRY_INTERVAL_MS = 5000;
@@ -75,6 +78,7 @@ const classification = { mode: 'auto', plotMarkers: [], fillMarkers: [] };
 
 const observer = { instance: null };
 const patchedWindows = new Map();
+const absorbedWindows = new Set();
 /**
  * Periodic re-check: other extensions re-wrap/restore `fetch` at any time. The
  * check only compares function identities, so running it while a generation
@@ -94,6 +98,7 @@ let autoCardRetryTimer = null;
 let autoCardRetryCount = 0;
 
 let seq = 0;
+let onRecordUpdatedCallback = null;
 
 function ctx() {
     return globalThis.SillyTavern?.getContext();
@@ -383,6 +388,7 @@ function patchWindow(win, isMainWindow = false) {
     const current = win.fetch;
     if (chainHasOurWrapper(current)) {
         // Somebody wrapped us: requests are still observed through our layer.
+        absorbedWindows.delete(win);
         patchedWindows.set(win, current);
         win.__tokenMonitorAuxHooked = true;
         win.__tokenMonitorAuxWrapper = current;
@@ -406,6 +412,7 @@ function patchWindow(win, isMainWindow = false) {
         // assignment. Remember the current fetch identity: it is re-evaluated
         // only if that identity changes, so the guard cannot make us install a
         // fresh (duplicate) wrapper on every scan.
+        absorbedWindows.add(win);
         try {
             win.__tokenMonitorAuxHooked = true;
             win.__tokenMonitorAuxWrapper = null;
@@ -415,6 +422,7 @@ function patchWindow(win, isMainWindow = false) {
         }
         return;
     }
+    absorbedWindows.delete(win);
     patchedWindows.set(win, current);
     win.__tokenMonitorAuxHooked = true;
     win.__tokenMonitorAuxWrapper = wrapper;
@@ -433,6 +441,15 @@ function pruneClosedWindows() {
             }
         } catch {
             patchedWindows.delete(win);
+        }
+    }
+    for (const win of [...absorbedWindows]) {
+        try {
+            if (win.closed) {
+                absorbedWindows.delete(win);
+            }
+        } catch {
+            absorbedWindows.delete(win);
         }
     }
 }
@@ -455,7 +472,7 @@ function isGenerateUrl(url) {
         return false;
     }
     const path = url.split('?')[0].split('#')[0];
-    return path.endsWith(GENERATE_PATH);
+    return GENERATE_PATHS.some(suffix => path.endsWith(suffix));
 }
 
 /** Whether a URL is a provider-native generation endpoint (database 直连 mode). */
@@ -644,6 +661,7 @@ function isWrapperLive(win, wrapper) {
 
 function deactivateWindow(win) {
     patchedWindows.delete(win);
+    absorbedWindows.delete(win);
     try {
         delete win.__tokenMonitorAuxHooked;
         delete win.__tokenMonitorAuxWrapper;
@@ -945,6 +963,14 @@ function mergeUsage(previous, next) {
     return merged;
 }
 
+/** Fast substring prefilter for SSE/NDJSON chunks when only `usage` is needed. */
+function payloadMayContainUsage(payload) {
+    return payload.includes('"usage"')
+        || payload.includes('"usageMetadata"')
+        || payload.includes('"message_start"')
+        || payload.includes('"message_delta"');
+}
+
 /**
  * Parse a generate-response body.
  *
@@ -960,9 +986,10 @@ function mergeUsage(previous, next) {
  * newline is not dropped.
  *
  * @param {string} raw response body
+ * @param {{ usageOnly?: boolean }} [options]
  * @returns {{ text: string, usage: object|null }}
  */
-export function parseResponseBody(raw) {
+export function parseResponseBody(raw, { usageOnly = false } = {}) {
     const source = typeof raw === 'string' ? raw : '';
     const state = { text: '', usage: null };
     if (!source.trim()) {
@@ -996,6 +1023,9 @@ export function parseResponseBody(raw) {
         if (!payload || payload === '[DONE]' || payload === 'DONE') {
             continue;
         }
+        if (usageOnly && !payloadMayContainUsage(payload)) {
+            continue;
+        }
         const chunk = tryParseJson(payload);
         if (chunk) {
             absorbChunk(state, chunk);
@@ -1005,7 +1035,7 @@ export function parseResponseBody(raw) {
     return state;
 }
 
-function collectResponse(response, onDone) {
+function collectResponse(response, onDone, options) {
     let clone;
     try {
         clone = response.clone();
@@ -1016,8 +1046,13 @@ function collectResponse(response, onDone) {
 
     // Read as text and sniff the format: the content-type header is unreliable.
     void clone.text()
-        .then(raw => onDone(parseResponseBody(raw)))
+        .then(raw => onDone(parseResponseBody(raw, options)))
         .catch(() => onDone({ text: '', usage: null }));
+}
+
+function isFailedResponse(response) {
+    return response?.ok === false
+        || (typeof response?.status === 'number' && response.status >= 400);
 }
 
 function createWrappedFetch(original, isMainWindow) {
@@ -1039,6 +1074,14 @@ function createWrappedFetch(original, isMainWindow) {
         }
 
         const url = typeof input === 'string' ? input : (input?.url ?? '');
+        const database = isDatabaseRequest(init) || isDatabaseRequest(rawInput);
+        // Provider-native endpoints only count for database traffic; any other
+        // same-origin POST (chat/settings/world-book saves can be megabytes!)
+        // exits immediately before `JSON.parse`.
+        if (!isGenerateUrl(url) && !(database && isDirectGenerateUrl(url))) {
+            return original(input, init);
+        }
+
         const rawBody = init?.body ?? (input && typeof input === 'object' ? input.body : null);
         let body = null;
         try {
@@ -1055,7 +1098,6 @@ function createWrappedFetch(original, isMainWindow) {
         // The request body is handed over too: `generate_data.prompt` can be
         // incomplete for some channels (that is where a bogus constant input
         // count came from), while the body is exactly what went over the wire.
-        const database = isDatabaseRequest(init);
         const storyLike = isStoryBodyType(body);
         // The database stamps a fetch flag on every call it sends. A flagged
         // call carrying a story `type` is its "零层正文" replay of the host
@@ -1063,10 +1105,7 @@ function createWrappedFetch(original, isMainWindow) {
         // sends is a supplemental call, even though it leaves through the main
         // window and therefore used to be invisible to this extension.
         const databaseAux = isMainWindow && database && !storyLike;
-        // Provider-native endpoints only count for database traffic; any other
-        // same-origin POST to e.g. `/v1/messages` is not a generation.
-        const interceptable = (isGenerateUrl(url) || (database && isDirectGenerateUrl(url)))
-            && looksLikeGenerationBody(body);
+        const interceptable = looksLikeGenerationBody(body);
 
         // A request may pass through several of our wrappers and past several
         // plugins, so the same call can reach this layer more than once. The
@@ -1123,10 +1162,18 @@ function createWrappedFetch(original, isMainWindow) {
                 usage: null,
                 categoryHint: classifyAtRequest(body, { database }),
                 chatLenAt: getChatLength(),
+                originChat: ctx()?.chat ?? null,
+                originChatId: ctx()?.chatId,
             }
             : null;
 
         const response = await original(input, init);
+
+        // Failed HTTP responses (401/429/500/...) are not successful billed
+        // completions; skipping them avoids recording bogus fallback token counts.
+        if (isFailedResponse(response)) {
+            return response;
+        }
 
         // Last line of defence: two wrappers of the same dispatch resolve with
         // the same Response. Counting the response object itself (not the
@@ -1147,7 +1194,7 @@ function createWrappedFetch(original, isMainWindow) {
                         request: mainCapture.request,
                     });
                 }
-            });
+            }, { usageOnly: true });
         }
 
         if (record && freshResponse) {
@@ -1176,6 +1223,20 @@ function ingest(record) {
     }
 }
 
+function isSameOriginChat(record) {
+    const context = ctx();
+    if (!context) {
+        return false;
+    }
+    if (record.originChat && context.chat !== record.originChat) {
+        return false;
+    }
+    if (record.originChatId !== undefined && context.chatId !== record.originChatId) {
+        return false;
+    }
+    return true;
+}
+
 async function handleIngest(record) {
     try {
         const usage = extractUsageTokens(record.usage);
@@ -1189,6 +1250,11 @@ async function handleIngest(record) {
         const cachedInput = usage?.cachedInput ?? 0;
         const cacheWriteInput = usage?.cacheWriteInput ?? 0;
 
+        // Abort if the user switched chats while fallback tokenization ran.
+        if (!isSameOriginChat(record)) {
+            return;
+        }
+
         const category = resolveCategory(record);
         const entry = appendRequest({
             kind: category,
@@ -1200,6 +1266,7 @@ async function handleIngest(record) {
             cacheWriteInput,
             ts: record.ts,
         });
+        onRecordUpdatedCallback?.();
 
         await recordAuxUsage({
             category,
@@ -1212,6 +1279,7 @@ async function handleIngest(record) {
             requestTexts: record.requestTexts,
             ts: record.ts,
         });
+        onRecordUpdatedCallback?.();
     } catch (error) {
         console.error('[TokenMonitor] aux ingest failed:', error);
     }
@@ -1221,7 +1289,32 @@ async function handleIngest(record) {
  * Public API
  * ------------------------------------------------------------------ */
 
-export function installAuxFetchInterceptor() {
+function hasAddedIframe(mutations) {
+    if (!Array.isArray(mutations)) {
+        return true;
+    }
+    for (const mutation of mutations) {
+        const added = mutation?.addedNodes;
+        if (!added || added.length === 0) {
+            continue;
+        }
+        for (const node of added) {
+            if (!node || node.nodeType !== 1) {
+                continue;
+            }
+            if (node.tagName === 'IFRAME') {
+                return true;
+            }
+            if (node.childElementCount > 0 && typeof node.querySelector === 'function' && node.querySelector('iframe')) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+export function installAuxFetchInterceptor({ onRecordUpdated } = {}) {
+    onRecordUpdatedCallback = typeof onRecordUpdated === 'function' ? onRecordUpdated : null;
     globalThis.__tokenMonitorIngest = handleIngest;
     installClassifierEvents();
     scheduleAutoCardRetry();
@@ -1229,7 +1322,14 @@ export function installAuxFetchInterceptor() {
     scanIframes();
 
     if (!observer.instance && typeof MutationObserver === 'function' && typeof document !== 'undefined') {
-        observer.instance = new MutationObserver(() => scanIframes());
+        observer.instance = new MutationObserver(mutations => {
+            // Streaming replies mutate text/span nodes dozens of times per
+            // second; only rescan immediately when an iframe is actually added.
+            // Other extensions replacing `window.fetch` are caught by the 4s watchdog.
+            if (hasAddedIframe(mutations)) {
+                scanIframes();
+            }
+        });
         observer.instance.observe(document.documentElement, { childList: true, subtree: true });
     }
 
@@ -1242,6 +1342,7 @@ export function installAuxFetchInterceptor() {
 }
 
 export function uninstallAuxFetchInterceptor() {
+    onRecordUpdatedCallback = null;
     for (const [win, original] of patchedWindows) {
         try {
             const wrapper = win.__tokenMonitorAuxWrapper;
@@ -1250,11 +1351,23 @@ export function uninstallAuxFetchInterceptor() {
             }
             delete win.__tokenMonitorAuxHooked;
             delete win.__tokenMonitorAuxWrapper;
+            delete win.__tokenMonitorAbsorbedFetch;
         } catch {
             /* ignore */
         }
     }
     patchedWindows.clear();
+
+    for (const win of absorbedWindows) {
+        try {
+            delete win.__tokenMonitorAuxHooked;
+            delete win.__tokenMonitorAuxWrapper;
+            delete win.__tokenMonitorAbsorbedFetch;
+        } catch {
+            /* ignore */
+        }
+    }
+    absorbedWindows.clear();
 
     observer.instance?.disconnect();
     observer.instance = null;

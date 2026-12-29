@@ -1,6 +1,6 @@
-/* Token Monitor extension styles — modern glassmorphism */
+/* Token Monitor — Minimalist Precision Telemetry HUD */
 
-/* ---------- menu entry / fallback button ---------- */
+/* ---------- menu entry / fallback FAB ---------- */
 
 #token_monitor_menu_entry {
     cursor: pointer;
@@ -11,64 +11,96 @@
     right: 18px;
     bottom: 18px;
     z-index: 30000;
-    width: 46px;
-    height: 46px;
+    width: 44px;
+    height: 44px;
     display: flex;
     align-items: center;
     justify-content: center;
-    border-radius: 16px;
+    border-radius: 13px;
     cursor: pointer;
-    background: linear-gradient(145deg, rgba(122, 140, 255, 0.42), rgba(20, 22, 40, 0.92));
+    background: rgba(24, 27, 42, 0.92);
     color: #eaeaea;
-    border: 1px solid rgba(150, 165, 255, 0.4);
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5), 0 4px 18px rgba(110, 130, 255, 0.35);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
-    transition: transform 0.15s;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease;
 }
 
 #token_monitor_fab:hover {
     transform: translateY(-2px);
+    border-color: rgba(124, 140, 255, 0.65);
+    background: rgba(32, 36, 56, 0.96);
 }
 
 /* ---------- panel shell ---------- */
 
 #token_monitor_panel {
-    /* overridden at runtime by applyPanelTheme() */
+    /* Runtime theme variables overridden by applyPanelTheme() */
     --tm-font: #eaeaea;
-    --tm-bg-rgb: 32, 34, 56;
+    --tm-bg-rgb: 32, 35, 58;
     --tm-bg-alpha: 0.82;
+
+    /* Adaptive tokens that stay crisp on both dark and light custom themes */
+    --tm-accent: #7c8cff;
+    --tm-main: #f5b942;
+    --tm-plot: #34d399;
+    --tm-fill: #60a5fa;
+    --tm-other: #94a3b8;
+    --tm-danger: #f87171;
+    --tm-warn: #fbbf24;
+
+    --tm-surface: rgba(148, 163, 184, 0.08);
+    --tm-surface: color-mix(in srgb, var(--tm-font) 5.5%, transparent);
+    --tm-surface-2: rgba(148, 163, 184, 0.13);
+    --tm-surface-2: color-mix(in srgb, var(--tm-font) 9.5%, transparent);
+    --tm-surface-hover: rgba(148, 163, 184, 0.16);
+    --tm-surface-hover: color-mix(in srgb, var(--tm-font) 12%, transparent);
+    --tm-border: rgba(148, 163, 184, 0.18);
+    --tm-border: color-mix(in srgb, var(--tm-font) 12%, transparent);
+    --tm-border-strong: rgba(148, 163, 184, 0.28);
+    --tm-border-strong: color-mix(in srgb, var(--tm-font) 22%, transparent);
+    --tm-muted: rgba(148, 163, 184, 0.85);
+    --tm-muted: color-mix(in srgb, var(--tm-font) 64%, transparent);
+    --tm-subtle: rgba(148, 163, 184, 0.65);
+    --tm-subtle: color-mix(in srgb, var(--tm-font) 46%, transparent);
 
     position: fixed;
     right: 20px;
     bottom: 20px;
-    width: 460px;
-    max-height: 72vh;
+    width: 440px;
+    max-width: calc(100vw - 16px);
+    max-height: 74vh;
+    max-height: min(74vh, calc(100dvh - 16px));
+    box-sizing: border-box;
     display: flex;
     flex-direction: column;
-    /* A flat translucent colour, deliberately not a gradient: an invalid or
-       partially-supported `background` (e.g. min()/calc() inside rgba) silently
-       drops the whole declaration, leaving the panel untinted and showing only
-       the page behind. The opacity slider must map 1:1 to what is seen. */
+    /* Flat translucent colour (deliberately not a gradient and no backdrop-filter)
+       so the opacity slider maps 1:1 from 0% completely transparent to 100% solid. */
     background-color: rgba(var(--tm-bg-rgb), var(--tm-bg-alpha));
-    /* No backdrop-filter here. Blurring the backdrop painted a white veil over
-       the page instead of revealing it, so lowering the opacity never looked
-       transparent and the panel turned white at 0%. The translucent colour
-       above is the only thing that should tint the panel. */
     color: var(--tm-font, #eaeaea);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    border-radius: 20px;
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    border: 1px solid var(--tm-border-strong);
+    border-radius: 16px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.42), 0 1px 0 inset rgba(255, 255, 255, 0.08);
     z-index: 30000;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
     font-size: 12px;
-    line-height: 1.45;
+    line-height: 1.4;
+    letter-spacing: 0.01em;
     overflow: hidden;
     user-select: none;
+    -webkit-user-select: none;
+    -webkit-font-smoothing: antialiased;
 }
 
-/* once the user has resized it, the panel follows the explicit size */
+#token_monitor_panel * {
+    box-sizing: border-box;
+}
+
+/* Resized panel removes the 74vh cap while still respecting the viewport */
 #token_monitor_panel.tm-resized {
-    max-height: none;
+    max-height: calc(100vh - 16px);
+    max-height: calc(100dvh - 16px);
 }
 
 #token_monitor_panel.tm-hidden {
@@ -76,15 +108,99 @@
 }
 
 #token_monitor_panel.tm-collapsed .tm-body,
-#token_monitor_panel.tm-collapsed .tm-settings-page {
+#token_monitor_panel.tm-collapsed .tm-settings-page,
+#token_monitor_panel.tm-collapsed .tm-export-menu {
     display: none;
 }
 
-/* Resizing persists an inline height on the panel, which would keep the
-   collapsed panel tall (only its content is hidden). Force the height back
-   to auto while collapsed; the stored height applies again on expand. */
+/* Collapsed panel snaps back to header height even when an explicit height was saved */
 #token_monitor_panel.tm-collapsed {
     height: auto !important;
+}
+
+#token_monitor_panel.tm-collapsed .tm-chevron-svg {
+    transform: rotate(-90deg);
+}
+
+/* ---------- monochrome SVG icons & semantic dots ---------- */
+
+#token_monitor_panel .tm-svg {
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.75;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex: 0 0 auto;
+    display: block;
+}
+
+#token_monitor_panel .tm-svg-sm {
+    width: 13px;
+    height: 13px;
+}
+
+#token_monitor_panel .tm-svg-xs {
+    width: 12px;
+    height: 12px;
+}
+
+#token_monitor_panel .tm-chevron-svg {
+    transition: transform 0.18s ease;
+}
+
+#token_monitor_panel .tm-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    display: inline-block;
+    flex: 0 0 auto;
+}
+
+#token_monitor_panel .tm-dot-main { background: var(--tm-main); }
+#token_monitor_panel .tm-dot-plot { background: var(--tm-plot); }
+#token_monitor_panel .tm-dot-fill { background: var(--tm-fill); }
+#token_monitor_panel .tm-dot-other { background: var(--tm-other); }
+
+/* ---------- thin custom scrollbars ---------- */
+
+#token_monitor_panel .tm-requests,
+#token_monitor_panel .tm-pane-summary,
+#token_monitor_panel .tm-settings-body,
+.tm-combo-list {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.3) transparent;
+}
+
+#token_monitor_panel .tm-requests::-webkit-scrollbar,
+#token_monitor_panel .tm-pane-summary::-webkit-scrollbar,
+#token_monitor_panel .tm-settings-body::-webkit-scrollbar,
+.tm-combo-list::-webkit-scrollbar {
+    width: 5px;
+    height: 5px;
+}
+
+#token_monitor_panel .tm-requests::-webkit-scrollbar-track,
+#token_monitor_panel .tm-pane-summary::-webkit-scrollbar-track,
+#token_monitor_panel .tm-settings-body::-webkit-scrollbar-track,
+.tm-combo-list::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+#token_monitor_panel .tm-requests::-webkit-scrollbar-thumb,
+#token_monitor_panel .tm-pane-summary::-webkit-scrollbar-thumb,
+#token_monitor_panel .tm-settings-body::-webkit-scrollbar-thumb,
+.tm-combo-list::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.28);
+    border-radius: 999px;
+}
+
+#token_monitor_panel .tm-requests::-webkit-scrollbar-thumb:hover,
+#token_monitor_panel .tm-pane-summary::-webkit-scrollbar-thumb:hover,
+#token_monitor_panel .tm-settings-body::-webkit-scrollbar-thumb:hover,
+.tm-combo-list::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.5);
 }
 
 /* ---------- header ---------- */
@@ -93,124 +209,317 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 12px;
+    gap: 8px;
+    padding: 8px 10px 8px 12px;
+    min-height: 40px;
     cursor: move;
-    background: linear-gradient(120deg, rgba(122, 140, 255, 0.24), rgba(122, 140, 255, 0.05) 65%);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    border-bottom: 1px solid var(--tm-border);
 }
 
 #token_monitor_panel .tm-title {
-    font-size: 14px;
-    font-weight: 700;
-    letter-spacing: 0.3px;
+    flex: 1 1 auto;
+    min-width: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    font-weight: 650;
+    letter-spacing: 0.02em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    touch-action: none;
+}
+
+#token_monitor_panel .tm-title .tm-svg {
+    color: var(--tm-accent);
 }
 
 #token_monitor_panel .tm-header-actions {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 3px;
 }
 
 #token_monitor_panel .tm-icon {
-    cursor: pointer;
-    opacity: 0.85;
-    width: 28px;
-    height: 28px;
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--tm-muted);
+    padding: 0;
+    margin: 0;
+    width: 26px;
+    height: 26px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border-radius: 10px;
-    transition: background 0.15s, transform 0.15s, opacity 0.15s;
+    border-radius: 7px;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
 #token_monitor_panel .tm-icon:hover {
-    opacity: 1;
-    background: rgba(255, 255, 255, 0.14);
-    transform: translateY(-1px);
+    color: var(--tm-font);
+    background: var(--tm-surface-hover);
 }
 
-/* big, obvious settings button */
-#token_monitor_panel .tm-gear {
-    font-size: 17px;
-    width: 34px;
-    height: 34px;
-    border-radius: 12px;
-    background: linear-gradient(140deg, rgba(122, 140, 255, 0.5), rgba(90, 110, 220, 0.26));
-    border: 1px solid rgba(150, 165, 255, 0.5);
-    box-shadow: 0 4px 16px rgba(110, 130, 255, 0.4);
+#token_monitor_panel .tm-icon.tm-icon-active {
+    color: var(--tm-accent);
+    background: rgba(124, 140, 255, 0.16);
+    border-color: rgba(124, 140, 255, 0.35);
 }
 
-#token_monitor_panel .tm-gear:hover {
-    transform: translateY(-1px) rotate(18deg);
-}
+/* ---------- export popover ---------- */
 
-/* ---------- body / totals / categories ---------- */
-
-#token_monitor_panel .tm-body {
-    padding: 12px;
+#token_monitor_panel .tm-export-menu {
+    position: absolute;
+    top: 42px;
+    right: 10px;
+    z-index: 9;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 2px;
+    padding: 4px;
+    min-width: 168px;
+    border-radius: 10px;
+    background: rgb(var(--tm-bg-rgb));
+    border: 1px solid var(--tm-border-strong);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+#token_monitor_panel .tm-export-menu.tm-hidden {
+    display: none;
+}
+
+#token_monitor_panel .tm-export-item {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 11.5px;
+    text-align: left;
+    padding: 6px 9px;
+    border-radius: 7px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+    transition: background 0.12s ease;
+}
+
+#token_monitor_panel .tm-export-item .tm-svg {
+    color: var(--tm-muted);
+}
+
+#token_monitor_panel .tm-export-item:hover {
+    background: var(--tm-surface-hover);
+}
+
+#token_monitor_panel .tm-export-item:hover .tm-svg {
+    color: var(--tm-accent);
+}
+
+/* ---------- body / hero KPI summary ---------- */
+
+#token_monitor_panel .tm-body {
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
     overflow: hidden;
     min-height: 0;
     flex: 1 1 auto;
 }
 
-#token_monitor_panel .tm-total-card {
+#token_monitor_panel .tm-price-banner {
     display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 4px 14px;
-    border-radius: 14px;
-    padding: 8px 12px;
-    background: linear-gradient(135deg, rgba(122, 140, 255, 0.3), rgba(88, 70, 220, 0.16) 55%, rgba(255, 255, 255, 0.05));
-    border: 1px solid rgba(150, 165, 255, 0.38);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 6px 18px rgba(60, 70, 160, 0.22);
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex: 0 0 auto;
+    padding: 6px 9px;
+    border-radius: 9px;
+    background: rgba(251, 191, 36, 0.12);
+    border: 1px solid rgba(251, 191, 36, 0.34);
+    font-size: 11px;
+}
+
+#token_monitor_panel .tm-price-banner.tm-hidden {
+    display: none;
+}
+
+#token_monitor_panel .tm-banner-btn {
+    appearance: none;
+    flex: 0 0 auto;
+    border: 1px solid rgba(251, 191, 36, 0.48);
+    background: rgba(251, 191, 36, 0.2);
+    color: inherit;
+    font: inherit;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+#token_monitor_panel .tm-banner-btn:hover {
+    background: rgba(251, 191, 36, 0.34);
+}
+
+#token_monitor_panel .tm-total-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    border-radius: 11px;
+    padding: 9px 11px 10px;
+    background: var(--tm-surface);
+    border: 1px solid var(--tm-border);
     font-variant-numeric: tabular-nums;
+    overflow: hidden;
     flex: 0 0 auto;
 }
 
+#token_monitor_panel .tm-total-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+#token_monitor_panel .tm-total-primary {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+}
+
 #token_monitor_panel .tm-total-cost {
-    font-size: 18px;
+    font-size: 20px;
     font-weight: 700;
-    letter-spacing: 0.2px;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
 }
 
-#token_monitor_panel .tm-total-calls,
-#token_monitor_panel .tm-total-tokens {
-    font-size: 12px;
-    opacity: 0.92;
+#token_monitor_panel .tm-total-meta {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--tm-muted);
+    white-space: nowrap;
 }
 
-#token_monitor_panel .tm-total-metrics {
-    gap: 4px 12px;
+#token_monitor_panel .tm-total-meta b {
+    color: var(--tm-font);
+    font-weight: 600;
 }
+
+#token_monitor_panel .tm-sep {
+    color: var(--tm-subtle);
+}
+
+#token_monitor_panel .tm-unpriced-warn,
+#token_monitor_panel .tm-cat-warn {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(251, 191, 36, 0.16);
+    border: 1px solid rgba(251, 191, 36, 0.42);
+    color: var(--tm-warn);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.35;
+    white-space: nowrap;
+}
+
+#token_monitor_panel .tm-cache-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+    background: var(--tm-surface-2);
+    overflow: hidden;
+}
+
+#token_monitor_panel .tm-cache-bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, var(--tm-accent), var(--tm-plot));
+    transition: width 0.25s ease;
+}
+
+/* ---------- metrics strip ---------- */
 
 #token_monitor_panel .tm-metrics {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px 12px;
+    align-items: baseline;
+    gap: 3px 10px;
     font-variant-numeric: tabular-nums;
 }
 
 #token_monitor_panel .tm-metric {
-    opacity: 0.92;
+    display: inline-flex;
+    align-items: baseline;
+    gap: 3px;
     white-space: nowrap;
+}
+
+#token_monitor_panel .tm-k {
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--tm-subtle);
 }
 
 #token_monitor_panel .tm-metric b {
     font-weight: 600;
+    font-size: 11.5px;
 }
 
-/* ---------- tabs ---------- */
+#token_monitor_panel .tm-metric-dim b {
+    color: var(--tm-muted);
+    font-weight: 500;
+}
+
+#token_monitor_panel .tm-metric-cache b {
+    color: var(--tm-fill);
+}
+
+#token_monitor_panel .tm-metric-good b {
+    color: var(--tm-plot);
+}
+
+#token_monitor_panel .tm-metric-write b {
+    color: var(--tm-main);
+}
+
+#token_monitor_panel .tm-total-metrics {
+    padding-top: 5px;
+    border-top: 1px solid var(--tm-border);
+    gap: 3px 11px;
+}
+
+/* ---------- segmented tabs ---------- */
 
 #token_monitor_panel .tm-tabbar {
     display: flex;
-    gap: 6px;
-    padding: 3px;
-    border-radius: 12px;
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    gap: 2px;
+    padding: 2px;
+    border-radius: 9px;
+    background: var(--tm-surface);
+    border: 1px solid var(--tm-border);
     flex: 0 0 auto;
 }
 
@@ -219,26 +528,24 @@
     appearance: none;
     border: 1px solid transparent;
     background: transparent;
-    color: inherit;
+    color: var(--tm-muted);
     font: inherit;
+    font-size: 11.5px;
     font-weight: 600;
-    padding: 6px 8px;
-    border-radius: 9px;
+    padding: 4px 8px;
+    border-radius: 7px;
     cursor: pointer;
-    opacity: 0.72;
-    transition: background 0.15s, opacity 0.15s, border-color 0.15s;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
 #token_monitor_panel .tm-tab:hover {
-    opacity: 1;
-    background: rgba(255, 255, 255, 0.08);
+    color: var(--tm-font);
 }
 
 #token_monitor_panel .tm-tab.tm-active {
-    opacity: 1;
-    background: linear-gradient(140deg, rgba(122, 140, 255, 0.5), rgba(90, 110, 220, 0.28));
-    border-color: rgba(150, 165, 255, 0.5);
-    box-shadow: 0 4px 14px rgba(110, 130, 255, 0.3);
+    color: var(--tm-font);
+    background: var(--tm-surface-2);
+    border-color: var(--tm-border-strong);
 }
 
 /* ---------- panes ---------- */
@@ -246,7 +553,7 @@
 #token_monitor_panel .tm-pane {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 7px;
     min-height: 0;
     flex: 1 1 auto;
 }
@@ -257,25 +564,44 @@
 
 #token_monitor_panel .tm-pane-summary {
     overflow-y: auto;
+    padding-right: 2px;
 }
 
-/* ---------- category cards ---------- */
+/* ---------- semantic left accent bar ---------- */
+
+#token_monitor_panel .tm-accent-main { --tm-card-accent: var(--tm-main); }
+#token_monitor_panel .tm-accent-plot { --tm-card-accent: var(--tm-plot); }
+#token_monitor_panel .tm-accent-fill { --tm-card-accent: var(--tm-fill); }
+#token_monitor_panel .tm-accent-other { --tm-card-accent: var(--tm-other); }
+
+/* ---------- category summary grid ---------- */
 
 #token_monitor_panel .tm-cats {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-    gap: 8px;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 7px;
 }
 
 #token_monitor_panel .tm-cat-card {
-    border-radius: 14px;
-    padding: 8px 10px;
-    background: rgba(255, 255, 255, 0.07);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    position: relative;
+    border-radius: 10px;
+    padding: 8px 10px 10px 12px;
+    background: var(--tm-surface);
+    border: 1px solid var(--tm-border);
+    border-left: 2.5px solid var(--tm-card-accent, var(--tm-border-strong));
     display: flex;
     flex-direction: column;
     gap: 4px;
     min-width: 0;
+    cursor: pointer;
+    overflow: hidden;
+    transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+#token_monitor_panel .tm-cat-card:hover {
+    background: var(--tm-surface-hover);
+    border-color: var(--tm-border-strong);
+    border-left-color: var(--tm-card-accent, var(--tm-accent));
 }
 
 #token_monitor_panel .tm-cat-head {
@@ -286,6 +612,10 @@
 }
 
 #token_monitor_panel .tm-cat-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
@@ -294,19 +624,32 @@
 
 #token_monitor_panel .tm-cat-cost {
     font-variant-numeric: tabular-nums;
-    font-weight: 600;
+    font-size: 12.5px;
+    font-weight: 650;
     white-space: nowrap;
 }
 
 #token_monitor_panel .tm-cat-sub {
-    opacity: 0.65;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    color: var(--tm-muted);
     font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+}
+
+#token_monitor_panel .tm-cat-sub b {
+    color: var(--tm-font);
+    font-weight: 600;
 }
 
 #token_monitor_panel .tm-metrics-mini {
-    font-size: 10.5px;
-    opacity: 0.88;
     gap: 2px 8px;
+}
+
+#token_monitor_panel .tm-metrics-mini .tm-metric b {
+    font-size: 10.5px;
 }
 
 /* ---------- filter chips ---------- */
@@ -314,52 +657,70 @@
 #token_monitor_panel .tm-filters {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: 4px;
     flex: 0 0 auto;
 }
 
 #token_monitor_panel .tm-filter-chip {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    min-height: 28px;
-    padding: 4px 10px;
+    gap: 5px;
+    min-height: 24px;
+    padding: 2px 8px;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    background: rgba(255, 255, 255, 0.06);
-    color: inherit;
+    border: 1px solid var(--tm-border);
+    background: transparent;
+    color: var(--tm-muted);
     font: inherit;
     font-size: 11px;
-    font-weight: 600;
+    font-weight: 500;
     cursor: pointer;
     user-select: none;
-    transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 #token_monitor_panel .tm-filter-chip:hover {
-    background: rgba(255, 255, 255, 0.12);
-    border-color: rgba(150, 165, 255, 0.4);
+    color: var(--tm-font);
+    background: var(--tm-surface);
+    border-color: var(--tm-border-strong);
 }
 
 #token_monitor_panel .tm-filter-chip.tm-active {
-    background: linear-gradient(140deg, rgba(122, 140, 255, 0.55), rgba(90, 110, 220, 0.32));
-    border-color: rgba(150, 165, 255, 0.78);
-    box-shadow: 0 3px 12px rgba(110, 130, 255, 0.35), inset 0 0 0 1px rgba(255, 255, 255, 0.15);
+    color: var(--tm-font);
+    font-weight: 600;
+    background: var(--tm-surface-2);
+    border-color: var(--tm-border-strong);
+}
+
+#token_monitor_panel .tm-filter-chip.tm-chip-main.tm-active {
+    border-color: rgba(245, 185, 66, 0.55);
+    background: rgba(245, 185, 66, 0.14);
+}
+
+#token_monitor_panel .tm-filter-chip.tm-chip-plot.tm-active {
+    border-color: rgba(52, 211, 153, 0.55);
+    background: rgba(52, 211, 153, 0.14);
+}
+
+#token_monitor_panel .tm-filter-chip.tm-chip-fill.tm-active {
+    border-color: rgba(96, 165, 250, 0.55);
+    background: rgba(96, 165, 250, 0.14);
+}
+
+#token_monitor_panel .tm-filter-chip.tm-chip-other.tm-active {
+    border-color: rgba(148, 163, 184, 0.55);
+    background: rgba(148, 163, 184, 0.16);
 }
 
 #token_monitor_panel .tm-filter-count {
-    min-width: 16px;
-    padding: 0 4px;
-    border-radius: 999px;
-    background: rgba(0, 0, 0, 0.28);
     font-size: 10px;
-    line-height: 15px;
-    text-align: center;
+    color: var(--tm-subtle);
+    font-variant-numeric: tabular-nums;
 }
 
-#token_monitor_panel .tm-filter-check {
-    color: #b6ffb0;
-    font-weight: 700;
+#token_monitor_panel .tm-filter-chip.tm-active .tm-filter-count {
+    color: var(--tm-font);
+    opacity: 0.85;
 }
 
 #token_monitor_panel .tm-filter-status {
@@ -368,33 +729,46 @@
     justify-content: space-between;
     gap: 8px;
     flex: 0 0 auto;
-    padding: 5px 10px;
-    border-radius: 10px;
-    background: rgba(122, 140, 255, 0.16);
-    border: 1px solid rgba(150, 165, 255, 0.35);
+    padding: 4px 8px;
+    border-radius: 8px;
+    background: var(--tm-surface);
+    border: 1px solid var(--tm-border);
     font-size: 11px;
+    font-variant-numeric: tabular-nums;
 }
 
 #token_monitor_panel .tm-filter-status.tm-hidden {
     display: none;
 }
 
-#token_monitor_panel .tm-filter-clear {
-    appearance: none;
-    border: 1px solid rgba(255, 255, 255, 0.25);
-    background: rgba(255, 255, 255, 0.08);
-    color: inherit;
-    font: inherit;
-    font-size: 11px;
-    padding: 3px 8px;
-    border-radius: 8px;
-    cursor: pointer;
+#token_monitor_panel .tm-filter-status-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
 }
 
+#token_monitor_panel .tm-filter-clear {
+    appearance: none;
+    border: 1px solid var(--tm-border);
+    background: transparent;
+    color: var(--tm-muted);
+    font: inherit;
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
 #token_monitor_panel .tm-filter-clear:hover {
-    background: rgba(255, 90, 90, 0.28);
-    border-color: rgba(255, 120, 120, 0.5);
+    color: var(--tm-danger);
+    border-color: rgba(248, 113, 113, 0.45);
+    background: rgba(248, 113, 113, 0.12);
 }
 
 /* ---------- request list ---------- */
@@ -403,28 +777,29 @@
     overflow-y: auto;
     min-height: 40px;
     flex: 1 1 auto;
-    padding-right: 3px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-}
-
-#token_monitor_panel .tm-request {
-    border-radius: 14px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    background: rgba(255, 255, 255, 0.05);
-    padding: 8px 10px;
+    padding-right: 2px;
     display: flex;
     flex-direction: column;
     gap: 6px;
+}
+
+#token_monitor_panel .tm-request {
+    border-radius: 10px;
+    border: 1px solid var(--tm-border);
+    border-left: 2.5px solid var(--tm-card-accent, var(--tm-border-strong));
+    background: var(--tm-surface);
+    padding: 7px 9px 7px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
     cursor: pointer;
-    transition: background 0.15s, border-color 0.15s, transform 0.15s;
+    transition: background 0.14s ease, border-color 0.14s ease;
 }
 
 #token_monitor_panel .tm-request:hover {
-    background: rgba(122, 140, 255, 0.14);
-    border-color: rgba(150, 165, 255, 0.42);
-    transform: translateY(-1px);
+    background: var(--tm-surface-hover);
+    border-color: var(--tm-border-strong);
+    border-left-color: var(--tm-card-accent, var(--tm-accent));
 }
 
 #token_monitor_panel .tm-request[data-floor=""] {
@@ -439,57 +814,155 @@
 }
 
 #token_monitor_panel .tm-request-kind {
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: 6px;
     min-width: 0;
 }
 
-#token_monitor_panel .tm-request-floor {
-    opacity: 0.8;
-    font-size: 11px;
+#token_monitor_panel .tm-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
 }
 
-#token_monitor_panel .tm-request-time {
-    opacity: 0.7;
+#token_monitor_panel .tm-badge-main {
+    background: rgba(245, 185, 66, 0.16);
+    color: var(--tm-main);
+}
+
+#token_monitor_panel .tm-badge-plot {
+    background: rgba(52, 211, 153, 0.16);
+    color: var(--tm-plot);
+}
+
+#token_monitor_panel .tm-badge-fill {
+    background: rgba(96, 165, 250, 0.16);
+    color: var(--tm-fill);
+}
+
+#token_monitor_panel .tm-badge-other {
+    background: rgba(148, 163, 184, 0.18);
+    color: var(--tm-other);
+}
+
+#token_monitor_panel .tm-request-floor {
     font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--tm-font);
+    opacity: 0.85;
     white-space: nowrap;
+}
+
+#token_monitor_panel .tm-request-floor.tm-floor-none {
+    font-weight: 400;
+    color: var(--tm-subtle);
+    opacity: 1;
+}
+
+#token_monitor_panel .tm-regen {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 0 4px;
+    border-radius: 4px;
+    background: var(--tm-surface-2);
+    color: var(--tm-muted);
+    font-variant-numeric: tabular-nums;
 }
 
 #token_monitor_panel .tm-request-head-right {
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
+    flex: 0 0 auto;
+}
+
+#token_monitor_panel .tm-request-time {
+    color: var(--tm-subtle);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 
 #token_monitor_panel .tm-row-edit {
     appearance: none;
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    background: rgba(255, 255, 255, 0.08);
-    color: inherit;
-    width: 22px;
-    height: 22px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--tm-subtle);
+    width: 21px;
+    height: 21px;
     padding: 0;
-    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 6px;
     cursor: pointer;
-    font-size: 11px;
-    line-height: 1;
+    opacity: 0.65;
+    transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+#token_monitor_panel .tm-request:hover .tm-row-edit,
+#token_monitor_panel .tm-row-edit:hover {
+    opacity: 1;
 }
 
 #token_monitor_panel .tm-row-edit:hover {
-    background: rgba(122, 140, 255, 0.3);
-    border-color: rgba(150, 165, 255, 0.5);
+    color: var(--tm-font);
+    background: var(--tm-surface-2);
+    border-color: var(--tm-border);
 }
+
+#token_monitor_panel .tm-request-metrics {
+    font-size: 11px;
+}
+
+#token_monitor_panel .tm-request-foot {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    padding-top: 3px;
+    border-top: 1px solid var(--tm-border);
+}
+
+#token_monitor_panel .tm-request-model {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    color: var(--tm-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+}
+
+#token_monitor_panel .tm-request-cost {
+    font-variant-numeric: tabular-nums;
+    font-size: 11.5px;
+    font-weight: 650;
+    white-space: nowrap;
+    flex: 0 0 auto;
+}
+
+#token_monitor_panel .tm-request-cost.tm-cost-unknown {
+    color: var(--tm-subtle);
+    font-weight: 500;
+}
+
+/* ---------- inline single-record editor ---------- */
 
 #token_monitor_panel .tm-request-editor {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 6px;
     padding-top: 7px;
-    border-top: 1px dashed rgba(255, 255, 255, 0.16);
+    margin-top: 2px;
+    border-top: 1px dashed var(--tm-border-strong);
     cursor: default;
 }
 
@@ -501,149 +974,134 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
-    font-size: 10.5px;
-    opacity: 0.9;
+    font-size: 10px;
+    color: var(--tm-muted);
 }
 
-#token_monitor_panel .tm-edit-field input {
+#token_monitor_panel .tm-edit-field input,
+#token_monitor_panel .tm-edit-field select {
     width: 100%;
-    box-sizing: border-box;
     font-size: 11.5px;
-    padding: 5px 7px;
-    border-radius: 8px;
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    background: rgba(255, 255, 255, 0.08);
+    padding: 4px 7px;
+    border-radius: 7px;
+    border: 1px solid var(--tm-border-strong);
+    background: var(--tm-surface-2);
     color: var(--tm-font, #eaeaea) !important;
     -webkit-text-fill-color: var(--tm-font, #eaeaea);
+}
+
+#token_monitor_panel .tm-edit-field input:focus,
+#token_monitor_panel .tm-edit-field select:focus {
+    outline: none;
+    border-color: var(--tm-accent);
 }
 
 #token_monitor_panel .tm-edit-actions {
     grid-column: 1 / -1;
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
+    padding-top: 2px;
 }
 
 #token_monitor_panel .tm-edit-hint {
     margin-right: auto;
-    font-size: 10.5px;
-    opacity: 0.6;
+    font-size: 10px;
+    color: var(--tm-subtle);
 }
 
 #token_monitor_panel .tm-edit-btn {
     appearance: none;
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--tm-border-strong);
+    background: var(--tm-surface);
     color: inherit;
     font: inherit;
     font-size: 11px;
-    padding: 4px 10px;
-    border-radius: 8px;
+    font-weight: 500;
+    padding: 3px 9px;
+    border-radius: 7px;
     cursor: pointer;
-}
-
-#token_monitor_panel .tm-edit-save {
-    background: rgba(122, 140, 255, 0.35);
-    border-color: rgba(150, 165, 255, 0.6);
+    transition: background 0.12s ease, border-color 0.12s ease;
 }
 
 #token_monitor_panel .tm-edit-btn:hover {
-    background: rgba(255, 255, 255, 0.15);
+    background: var(--tm-surface-hover);
+}
+
+#token_monitor_panel .tm-edit-save {
+    background: rgba(124, 140, 255, 0.28);
+    border-color: rgba(124, 140, 255, 0.6);
+    font-weight: 600;
 }
 
 #token_monitor_panel .tm-edit-save:hover {
-    background: rgba(122, 140, 255, 0.5);
+    background: rgba(124, 140, 255, 0.42);
 }
 
-#token_monitor_panel .tm-request-metrics {
-    font-size: 11px;
+#token_monitor_panel .tm-edit-del {
+    border-color: rgba(248, 113, 113, 0.36);
+    background: rgba(248, 113, 113, 0.1);
+    color: var(--tm-danger);
 }
 
-#token_monitor_panel .tm-request-foot {
+#token_monitor_panel .tm-edit-del:hover,
+#token_monitor_panel .tm-edit-del-confirm {
+    background: rgba(248, 113, 113, 0.28);
+    border-color: rgba(248, 113, 113, 0.72);
+    color: #fff;
+}
+
+/* ---------- pagination & empty state ---------- */
+
+#token_monitor_panel .tm-load-more {
     display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 8px;
+    gap: 6px;
+    padding: 4px 0 2px;
+}
+
+#token_monitor_panel .tm-load-more-btn {
+    flex: 1 1 0;
+    appearance: none;
+    border: 1px solid var(--tm-border);
+    background: var(--tm-surface);
+    color: var(--tm-muted);
+    font: inherit;
     font-size: 11px;
+    padding: 5px 8px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
-#token_monitor_panel .tm-request-model {
-    opacity: 0.88;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-}
-
-#token_monitor_panel .tm-request-cost {
-    font-variant-numeric: tabular-nums;
-    font-weight: 600;
-    white-space: nowrap;
-}
-
-#token_monitor_panel .tm-regen {
-    opacity: 0.85;
-    font-size: 10px;
-}
-
-#token_monitor_panel .tm-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 10.5px;
-    font-weight: 600;
-    background: rgba(255, 255, 255, 0.14);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    white-space: nowrap;
-}
-
-#token_monitor_panel .tm-badge-main {
-    background: rgba(255, 193, 7, 0.28);
-    border-color: rgba(255, 193, 7, 0.45);
-}
-
-#token_monitor_panel .tm-badge-plot {
-    background: rgba(76, 175, 80, 0.28);
-    border-color: rgba(76, 175, 80, 0.45);
-}
-
-#token_monitor_panel .tm-badge-fill {
-    background: rgba(33, 150, 243, 0.28);
-    border-color: rgba(33, 150, 243, 0.45);
-}
-
-#token_monitor_panel .tm-badge-other {
-    background: rgba(158, 158, 158, 0.28);
-    border-color: rgba(158, 158, 158, 0.45);
+#token_monitor_panel .tm-load-more-btn:hover {
+    color: var(--tm-font);
+    background: var(--tm-surface-hover);
+    border-color: var(--tm-border-strong);
 }
 
 #token_monitor_panel .tm-empty {
-    padding: 16px 8px;
-    opacity: 0.6;
+    padding: 24px 8px;
+    color: var(--tm-subtle);
+    font-size: 11.5px;
     text-align: center;
 }
 
-/* ---------- settings page (visually distinct overlay) ---------- */
+/* ---------- settings page (always opaque, unaffected by panel opacity slider) ---------- */
 
 #token_monitor_panel .tm-settings-page {
     position: absolute;
-    left: 10px;
-    right: 10px;
-    top: 54px;
-    bottom: 12px;
+    left: 8px;
+    right: 8px;
+    top: 46px;
+    bottom: 8px;
     z-index: 6;
     display: flex;
     flex-direction: column;
-    border-radius: 16px;
-    /* The settings page is always fully opaque: the opacity slider only affects
-       the panel behind it, never the settings surface itself. */
-    background:
-        linear-gradient(165deg, rgba(122, 140, 255, 0.12), rgba(122, 140, 255, 0.02)),
-        rgb(var(--tm-bg-rgb));
-    border: 1.5px solid rgba(122, 140, 255, 0.6);
-    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    border-radius: 12px;
+    /* Always solid opaque so settings remain legible even at 0% panel opacity */
+    background-color: rgb(var(--tm-bg-rgb));
+    border: 1px solid var(--tm-border-strong);
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.48);
     overflow: hidden;
 }
 
@@ -655,36 +1113,93 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 12px;
-    background: rgba(122, 140, 255, 0.22);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 8px 10px 8px 12px;
+    border-bottom: 1px solid var(--tm-border);
+    background: var(--tm-surface);
 }
 
 #token_monitor_panel .tm-settings-title {
-    font-size: 13px;
-    font-weight: 700;
+    font-size: 12.5px;
+    font-weight: 650;
+}
+
+#token_monitor_panel .tm-settings-head-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+#token_monitor_panel .tm-kbd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--tm-border-strong);
+    background: var(--tm-surface);
+    color: var(--tm-subtle);
 }
 
 #token_monitor_panel .tm-settings-body {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 12px;
+    gap: 8px;
+    padding: 10px 12px 12px;
     overflow-y: auto;
     min-height: 0;
     flex: 1 1 auto;
 }
 
 #token_monitor_panel .tm-settings-note {
-    opacity: 0.7;
+    color: var(--tm-muted);
+    font-size: 10.5px;
+    line-height: 1.45;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--tm-surface);
+    border: 1px solid var(--tm-border);
+}
+
+#token_monitor_panel .tm-settings-section {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 6px;
+    padding-top: 10px;
+    border-top: 1px solid var(--tm-border);
     font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--tm-muted);
+}
+
+#token_monitor_panel .tm-settings-section-first {
+    margin-top: 0;
+    padding-top: 2px;
+    border-top: none;
+}
+
+#token_monitor_panel .tm-section-tag {
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(52, 211, 153, 0.14);
+    color: var(--tm-plot);
+    letter-spacing: 0;
 }
 
 #token_monitor_panel .tm-field {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    opacity: 0.95;
+    font-size: 11px;
+    color: var(--tm-muted);
+}
+
+#token_monitor_panel .tm-label-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
 }
 
 #token_monitor_panel .tm-field-label {
@@ -698,114 +1213,165 @@
 #token_monitor_panel .tm-field select,
 #token_monitor_panel .tm-field textarea {
     width: 100%;
-    box-sizing: border-box;
-    font-size: 12px;
-    padding: 7px 10px;
-    border-radius: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    background: rgba(255, 255, 255, 0.08);
-    /* ST's own input styling can force a dark text colour; keep our inputs
-       readable on the dark surface and follow the configured font colour. */
+    font-size: 11.5px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    border: 1px solid var(--tm-border-strong);
+    background: var(--tm-surface);
+    /* Override SillyTavern's .text_pole colour so text always matches --tm-font */
     color: var(--tm-font, #eaeaea) !important;
     -webkit-text-fill-color: var(--tm-font, #eaeaea);
+    transition: border-color 0.14s ease, background 0.14s ease;
 }
 
 #token_monitor_panel .tm-field input::placeholder,
 #token_monitor_panel .tm-field textarea::placeholder {
-    color: var(--tm-font, #eaeaea);
-    opacity: 0.5;
-    -webkit-text-fill-color: var(--tm-font, #eaeaea);
+    color: var(--tm-subtle);
+    -webkit-text-fill-color: var(--tm-subtle);
 }
 
 #token_monitor_panel .tm-field input:focus,
 #token_monitor_panel .tm-field select:focus,
 #token_monitor_panel .tm-field textarea:focus {
     outline: none;
-    border-color: rgba(122, 140, 255, 0.75);
-    background: rgba(255, 255, 255, 0.12);
+    border-color: var(--tm-accent);
+    background: var(--tm-surface-2);
 }
 
-#token_monitor_panel .tm-price-status {
-    opacity: 0.7;
-    font-size: 11px;
+#token_monitor_panel select option {
+    background-color: rgb(var(--tm-bg-rgb));
+    color: var(--tm-font, #eaeaea);
 }
+
+#token_monitor_panel .tm-model-hint {
+    font-size: 10px;
+    line-height: 1.3;
+}
+
+#token_monitor_panel .tm-model-hint:empty {
+    display: none;
+}
+
+#token_monitor_panel .tm-hint-ok { color: var(--tm-plot); }
+#token_monitor_panel .tm-hint-fuzzy { color: var(--tm-warn); }
+#token_monitor_panel .tm-hint-warn { color: #fb923c; }
 
 /* ---------- appearance controls ---------- */
-
-#token_monitor_panel .tm-settings-section {
-    margin-top: 4px;
-    padding-top: 8px;
-    border-top: 1px solid rgba(255, 255, 255, 0.14);
-    font-weight: 700;
-    opacity: 0.9;
-}
 
 #token_monitor_panel .tm-color-row {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 5px;
 }
 
 #token_monitor_panel .tm-color-row .text_pole {
     flex: 1 1 auto;
     min-width: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
-#token_monitor_panel .tm-color-swatch {
+#token_monitor_panel .tm-color-picker {
     flex: 0 0 auto;
-    width: 28px;
+    width: 30px !important;
     height: 28px;
-    border-radius: 9px;
-    border: 1px solid rgba(255, 255, 255, 0.3);
-    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.2);
+    padding: 2px !important;
+    border-radius: 7px !important;
+    border: 1px solid var(--tm-border-strong) !important;
+    background: var(--tm-surface) !important;
+    cursor: pointer;
+}
+
+#token_monitor_panel .tm-color-picker::-webkit-color-swatch-wrapper {
+    padding: 0;
+}
+
+#token_monitor_panel .tm-color-picker::-webkit-color-swatch {
+    border: none;
+    border-radius: 4px;
 }
 
 #token_monitor_panel .tm-opacity-value {
-    float: right;
-    opacity: 0.75;
-    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    color: var(--tm-font);
+    font-size: 11px;
 }
 
 #token_monitor_panel .tm-range {
+    -webkit-appearance: none;
+    appearance: none;
     width: 100%;
-    accent-color: #7a8cff;
+    height: 4px !important;
+    padding: 0 !important;
+    margin: 5px 0;
+    border: none !important;
+    border-radius: 999px !important;
+    background: var(--tm-border-strong) !important;
+    accent-color: var(--tm-accent);
+    cursor: pointer;
+}
+
+#token_monitor_panel .tm-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 999px;
+    background: var(--tm-accent);
+    border: 2px solid rgb(var(--tm-bg-rgb));
+    box-shadow: 0 0 0 1px rgba(124, 140, 255, 0.55);
+    cursor: pointer;
+}
+
+#token_monitor_panel .tm-range::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: 999px;
+    background: var(--tm-accent);
+    border: 2px solid rgb(var(--tm-bg-rgb));
+    box-shadow: 0 0 0 1px rgba(124, 140, 255, 0.55);
+    cursor: pointer;
+}
+
+#token_monitor_panel .tm-reset-theme {
+    font-size: 11px;
+    padding: 5px 8px !important;
 }
 
 /* ---------- model redirects & custom models ---------- */
 
 #token_monitor_panel .tm-subnote {
     font-size: 10.5px;
-    opacity: 0.7;
-    margin-top: -4px;
+    color: var(--tm-subtle);
+    margin-top: -3px;
 }
 
 #token_monitor_panel .tm-model-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
 }
 
 #token_monitor_panel .tm-model-empty {
-    font-size: 11px;
-    opacity: 0.55;
-    padding: 2px 4px;
+    font-size: 10.5px;
+    color: var(--tm-subtle);
+    padding: 2px 2px;
 }
 
 #token_monitor_panel .tm-model-row {
-    padding: 7px 8px;
-    border-radius: 12px;
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    padding: 6px 7px;
+    border-radius: 9px;
+    background: var(--tm-surface);
+    border: 1px solid var(--tm-border);
 }
 
 #token_monitor_panel .tm-model-row input[type="text"],
 #token_monitor_panel .tm-model-row input[type="number"] {
-    box-sizing: border-box;
-    font-size: 11.5px;
-    padding: 6px 8px;
-    border-radius: 9px;
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    background: rgba(255, 255, 255, 0.08);
+    font-size: 11px;
+    padding: 5px 7px;
+    border-radius: 7px;
+    border: 1px solid var(--tm-border-strong);
+    background: var(--tm-surface-2);
     color: var(--tm-font, #eaeaea) !important;
     -webkit-text-fill-color: var(--tm-font, #eaeaea);
 }
@@ -813,7 +1379,7 @@
 #token_monitor_panel .tm-redirect-row {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
 }
 
 #token_monitor_panel .tm-redirect-row .tm-in-from,
@@ -824,14 +1390,14 @@
 
 #token_monitor_panel .tm-arrow {
     flex: 0 0 auto;
-    opacity: 0.7;
+    color: var(--tm-subtle);
 }
 
 #token_monitor_panel .tm-custom-row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
 }
 
 #token_monitor_panel .tm-custom-row .tm-in-name {
@@ -841,7 +1407,7 @@
 
 #token_monitor_panel .tm-custom-row .tm-in-num {
     flex: 1 1 40%;
-    min-width: 84px;
+    min-width: 82px;
 }
 
 #token_monitor_panel .tm-custom-row .tm-in-enabled-wrap {
@@ -860,44 +1426,27 @@
 #token_monitor_panel .tm-row-del {
     flex: 0 0 auto;
     appearance: none;
-    width: 24px;
-    height: 24px;
-    border-radius: 8px;
-    border: 1px solid rgba(255, 120, 120, 0.4);
-    background: rgba(255, 90, 90, 0.14);
-    color: inherit;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    border: 1px solid rgba(248, 113, 113, 0.35);
+    background: rgba(248, 113, 113, 0.1);
+    color: var(--tm-danger);
     cursor: pointer;
-    font-size: 11px;
+    font-size: 10.5px;
     line-height: 1;
 }
 
 #token_monitor_panel .tm-row-del:hover {
-    background: rgba(255, 90, 90, 0.32);
-    border-color: rgba(255, 120, 120, 0.6);
+    background: rgba(248, 113, 113, 0.26);
+    border-color: rgba(248, 113, 113, 0.65);
 }
 
-#token_monitor_panel .tm-actions .menu_button,
-#token_monitor_panel .tm-add {
-    /* normalized below (kept for the add buttons too) */
-    margin: 0;
-}
-
-#token_monitor_panel .tm-add {
-    width: 100%;
-    box-sizing: border-box;
-    padding: 8px 10px;
-    border-radius: 12px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
-}
-
-/* ---------- batch numeric fix ---------- */
+/* ---------- batch fix & action buttons ---------- */
 
 #token_monitor_panel .tm-batch-row {
     display: flex;
-    gap: 8px;
+    gap: 6px;
 }
 
 #token_monitor_panel .tm-field-inline {
@@ -905,53 +1454,117 @@
     min-width: 0;
 }
 
-#token_monitor_panel .tm-actions {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-}
-
-/* ST's .menu_button is width:min-content with vertical margins; normalize it
-   into equal-width buttons inside the settings grid */
-#token_monitor_panel .tm-actions .menu_button {
+#token_monitor_panel .tm-add {
     width: 100%;
     margin: 0;
-    padding: 9px 10px;
-    box-sizing: border-box;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    border-radius: 12px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--tm-border-strong);
+    background: var(--tm-surface);
+    color: var(--tm-font);
+    font-size: 11px;
+    font-weight: 500;
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 4px;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+#token_monitor_panel .tm-add:hover {
+    background: var(--tm-surface-hover);
+    border-color: var(--tm-border-strong);
+}
+
+#token_monitor_panel .tm-price-status {
+    color: var(--tm-subtle);
+    font-size: 10.5px;
+    padding-top: 4px;
+    border-top: 1px solid var(--tm-border);
+    font-variant-numeric: tabular-nums;
+}
+
+#token_monitor_panel .tm-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+}
+
+/* Normalize SillyTavern's .menu_button into clean equal buttons */
+#token_monitor_panel .tm-actions .menu_button {
+    width: 100%;
+    margin: 0;
+    padding: 7px 10px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    border-radius: 8px;
+    border: 1px solid var(--tm-border-strong);
+    background: var(--tm-surface);
+    color: var(--tm-font);
+    font-size: 11.5px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+#token_monitor_panel .tm-actions .menu_button:hover {
+    background: var(--tm-surface-hover);
+}
+
+#token_monitor_panel .tm-actions .tm-action-primary {
+    grid-column: 1 / -1;
+    font-weight: 600;
+    background: rgba(124, 140, 255, 0.22);
+    border-color: rgba(124, 140, 255, 0.5);
+}
+
+#token_monitor_panel .tm-actions .tm-action-primary:hover {
+    background: rgba(124, 140, 255, 0.34);
+}
+
+#token_monitor_panel .tm-actions .tm-dirty {
+    border-color: var(--tm-accent);
+    background: rgba(124, 140, 255, 0.34);
+    box-shadow: 0 0 0 2px rgba(124, 140, 255, 0.22);
 }
 
 #token_monitor_panel .tm-actions .tm-danger {
-    border-color: rgba(255, 120, 120, 0.55);
-    color: #ffb4b4;
+    border-color: rgba(248, 113, 113, 0.42);
+    color: var(--tm-danger);
+}
+
+#token_monitor_panel .tm-actions .tm-danger:hover {
+    background: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.65);
 }
 
 #token_monitor_panel .menu_button.disabled {
-    opacity: 0.5;
+    opacity: 0.48;
     pointer-events: none;
 }
 
-/* ---------- help (touch-friendly fallback for the native hover tooltips) ---------- */
+/* ---------- help disclosure ---------- */
 
 #token_monitor_panel .tm-help {
     margin-top: 2px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 12px;
-    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--tm-border);
+    border-radius: 9px;
+    background: var(--tm-surface);
     overflow: hidden;
 }
 
 #token_monitor_panel .tm-help > summary {
     cursor: pointer;
-    padding: 8px 10px;
+    padding: 6px 9px;
+    font-size: 11px;
     font-weight: 600;
+    color: var(--tm-muted);
     list-style: none;
     user-select: none;
 }
@@ -964,7 +1577,8 @@
     content: '▸';
     display: inline-block;
     margin-right: 6px;
-    transition: transform 0.15s;
+    font-size: 10px;
+    transition: transform 0.15s ease;
 }
 
 #token_monitor_panel .tm-help[open] > summary::before {
@@ -974,14 +1588,16 @@
 #token_monitor_panel .tm-help-body {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding: 0 10px 10px;
-    font-size: 11px;
-    opacity: 0.92;
+    gap: 5px;
+    padding: 0 9px 9px;
+    font-size: 10.5px;
+    color: var(--tm-muted);
+    line-height: 1.45;
 }
 
 #token_monitor_panel .tm-help-body b {
-    font-weight: 700;
+    color: var(--tm-font);
+    font-weight: 600;
 }
 
 /* ---------- resize handles ---------- */
@@ -992,12 +1608,13 @@
     width: 18px;
     height: 18px;
     z-index: 7;
-    opacity: 0.5;
-    transition: opacity 0.15s;
+    opacity: 0.35;
+    touch-action: none;
+    transition: opacity 0.15s ease;
 }
 
 #token_monitor_panel .tm-resize:hover {
-    opacity: 1;
+    opacity: 0.85;
 }
 
 #token_monitor_panel .tm-resize-br {
@@ -1005,11 +1622,11 @@
     cursor: nwse-resize;
     background:
         linear-gradient(135deg,
-            transparent 0 55%,
-            currentColor 55% 62%,
+            transparent 0 56%,
+            currentColor 56% 62%,
             transparent 62% 72%,
-            currentColor 72% 79%,
-            transparent 79%);
+            currentColor 72% 78%,
+            transparent 78%);
 }
 
 #token_monitor_panel .tm-resize-bl {
@@ -1017,34 +1634,53 @@
     cursor: nesw-resize;
     background:
         linear-gradient(45deg,
-            transparent 0 55%,
-            currentColor 55% 62%,
+            transparent 0 56%,
+            currentColor 56% 62%,
             transparent 62% 72%,
-            currentColor 72% 79%,
-            transparent 79%);
+            currentColor 72% 78%,
+            transparent 78%);
 }
 
 #token_monitor_panel.tm-collapsed .tm-resize {
     display: none;
 }
 
-/* ---------- model typeahead ---------- */
+@media (pointer: coarse) {
+    #token_monitor_panel .tm-resize {
+        width: 28px;
+        height: 28px;
+    }
+
+    #token_monitor_panel .tm-row-edit {
+        opacity: 0.85;
+    }
+}
+
+@media (max-width: 500px) {
+    #token_monitor_panel {
+        right: 8px;
+        bottom: 8px;
+    }
+}
+
+/* ---------- model typeahead dropdown ---------- */
 
 .tm-combo-list {
     position: fixed;
     z-index: 40000;
     overflow-y: auto;
-    padding: 4px 0;
-    font-size: 12px;
+    padding: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
     line-height: 1.4;
-    background: linear-gradient(165deg, rgba(38, 42, 76, 0.98), rgba(19, 21, 42, 0.98));
+    background: rgba(24, 27, 42, 0.98);
     color: #eaeaea;
-    border: 1px solid rgba(150, 165, 255, 0.4);
-    border-radius: 12px;
-    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+    border: 1px solid rgba(148, 163, 184, 0.32);
+    border-radius: 10px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.52);
     user-select: none;
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
 }
 
 .tm-combo-list.tm-hidden {
@@ -1052,7 +1688,8 @@
 }
 
 .tm-combo-option {
-    padding: 4px 10px;
+    padding: 5px 8px;
+    border-radius: 6px;
     cursor: pointer;
     white-space: nowrap;
     overflow: hidden;
@@ -1061,10 +1698,10 @@
 
 .tm-combo-option:hover,
 .tm-combo-option.tm-active {
-    background: rgba(122, 140, 255, 0.28);
+    background: rgba(124, 140, 255, 0.24);
 }
 
 .tm-combo-empty {
-    padding: 6px 10px;
+    padding: 6px 8px;
     opacity: 0.6;
 }

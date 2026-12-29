@@ -22,9 +22,12 @@ const MIN_FUZZY_LENGTH = 6;
 const MIN_VALID_ENTRIES = 3;
 
 const SEARCH_RESULT_LIMIT = 40;
+const RESOLVE_CACHE_MAX = 2000;
 
 let byKey = new Map();
 let byTail = new Map();
+let searchIndex = [];
+let resolveCache = new Map();
 let meta = { count: 0, updatedAt: null };
 
 /* ------------------------------------------------------------------ *
@@ -51,22 +54,40 @@ function openDb() {
 
 async function idbGet(key) {
     const db = await openDb();
-    return new Promise((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readonly');
-        const request = tx.objectStore(STORE_NAME).get(key);
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-    });
+    try {
+        return await new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE_NAME, 'readonly');
+            const request = tx.objectStore(STORE_NAME).get(key);
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+            tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+        });
+    } finally {
+        try {
+            db.close();
+        } catch {
+            /* ignore */
+        }
+    }
 }
 
 async function idbSet(key, value) {
     const db = await openDb();
-    return new Promise((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        tx.objectStore(STORE_NAME).put(value, key);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-    });
+    try {
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE_NAME, 'readwrite');
+            tx.objectStore(STORE_NAME).put(value, key);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+        });
+    } finally {
+        try {
+            db.close();
+        } catch {
+            /* ignore */
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ *
@@ -105,6 +126,8 @@ function isValidPriceData(data) {
 function setCatalogue(data, updatedAt) {
     byKey = new Map();
     byTail = new Map();
+    searchIndex = [];
+    resolveCache.clear();
 
     for (const [key, value] of Object.entries(data ?? {})) {
         if (!value || typeof value !== 'object') {
@@ -125,11 +148,15 @@ function setCatalogue(data, updatedAt) {
             cacheWriteCost: Number.isFinite(cacheWriteCost) ? cacheWriteCost : null,
         };
         const lowerKey = key.toLowerCase();
+        const isNew = !byKey.has(lowerKey);
         byKey.set(lowerKey, entry);
 
-        const tail = lowerKey.split('/').pop();
+        const tail = lowerKey.split('/').pop() || lowerKey;
         if (tail && !byTail.has(tail)) {
             byTail.set(tail, entry);
+        }
+        if (isNew) {
+            searchIndex.push({ key: lowerKey, tail, length: lowerKey.length });
         }
     }
 
@@ -141,40 +168,91 @@ export function getPriceMeta() {
 }
 
 /**
- * Search catalogue model keys by substring (case-insensitive).
- * Ranks tail-segment hits first, then shorter keys, so the most specific
- * `provider/model` entries surface near the top.
+ * Search catalogue model keys (and optional extra user-defined model names) by
+ * substring (case-insensitive). Ranks custom/extra hits and tail-segment hits
+ * first, then shorter keys, so the most specific entries surface near the top.
  * @param {string} query
  * @param {number} [limit]
+ * @param {string[]} [extraModels]
  * @returns {string[]} matching model keys, best first
  */
-export function searchModels(query, limit = SEARCH_RESULT_LIMIT) {
+export function searchModels(query, limit = SEARCH_RESULT_LIMIT, extraModels = []) {
     const needle = String(query ?? '').trim().toLowerCase();
-    if (!byKey.size) {
+    const extras = [];
+    const seenExtra = new Set();
+
+    if (Array.isArray(extraModels)) {
+        for (const raw of extraModels) {
+            const name = String(raw ?? '').trim();
+            const lower = name.toLowerCase();
+            if (!lower || seenExtra.has(lower)) {
+                continue;
+            }
+            seenExtra.add(lower);
+            const tail = lower.split('/').pop() || lower;
+            extras.push({ label: name, lower, tail, length: lower.length });
+        }
+    }
+
+    if (!searchIndex.length && !extras.length) {
         return [];
     }
+
     if (!needle) {
-        return [...byKey.keys()].slice(0, limit);
+        const out = [];
+        for (const item of extras) {
+            out.push(item.label);
+            if (out.length >= limit) {
+                return out;
+            }
+        }
+        for (const item of searchIndex) {
+            if (seenExtra.has(item.key)) {
+                continue;
+            }
+            out.push(item.key);
+            if (out.length >= limit) {
+                break;
+            }
+        }
+        return out;
     }
 
     const matches = [];
-    for (const key of byKey.keys()) {
-        const index = key.indexOf(needle);
+    for (const item of extras) {
+        const index = item.lower.indexOf(needle);
         if (index === -1) {
             continue;
         }
-        const tail = key.split('/').pop();
-        const isTailHit = tail?.includes(needle) ?? false;
         matches.push({
-            key,
-            tailHit: isTailHit ? 0 : 1,
+            key: item.label,
+            priority: 0,
+            tailHit: item.tail.includes(needle) ? 0 : 1,
             position: index,
-            length: key.length,
+            length: item.length,
+        });
+    }
+
+    for (const item of searchIndex) {
+        if (seenExtra.has(item.key)) {
+            continue;
+        }
+        const index = item.key.indexOf(needle);
+        if (index === -1) {
+            continue;
+        }
+        matches.push({
+            key: item.key,
+            priority: 1,
+            tailHit: item.tail.includes(needle) ? 0 : 1,
+            position: index,
+            length: item.length,
         });
     }
 
     matches.sort((a, b) => (
-        a.tailHit - b.tailHit
+        a.priority - b.priority
+        || a.tailHit - b.tailHit
         || a.position - b.position
         || a.length - b.length
         || a.key.localeCompare(b.key)
@@ -230,8 +308,16 @@ export async function updatePrices() {
  * Model matching + cost
  * ------------------------------------------------------------------ */
 
+function rememberResolved(query, result) {
+    if (resolveCache.size >= RESOLVE_CACHE_MAX) {
+        resolveCache.clear();
+    }
+    resolveCache.set(query, result);
+    return result;
+}
+
 /**
- * Resolve a model name to a price entry.
+ * Resolve a model name to a price entry (memoized per loaded catalogue).
  * 1. case-insensitive exact match
  * 2. tail segment match (strip `provider/` prefix)
  * 3. bidirectional contains, longest match (>= 6 chars), flagged fuzzy
@@ -245,13 +331,18 @@ export function resolvePrice(model) {
         return { found: false };
     }
 
+    const cached = resolveCache.get(query);
+    if (cached !== undefined) {
+        return cached;
+    }
+
     if (byKey.has(query)) {
-        return { found: true, fuzzy: false, ...byKey.get(query) };
+        return rememberResolved(query, { found: true, fuzzy: false, ...byKey.get(query) });
     }
 
     const tail = query.split('/').pop();
     if (tail && byTail.has(tail)) {
-        return { found: true, fuzzy: false, ...byTail.get(tail) };
+        return rememberResolved(query, { found: true, fuzzy: false, ...byTail.get(tail) });
     }
 
     let best = null;
@@ -266,10 +357,10 @@ export function resolvePrice(model) {
         }
     }
     if (best) {
-        return { found: true, fuzzy: true, ...best };
+        return rememberResolved(query, { found: true, fuzzy: true, ...best });
     }
 
-    return { found: false };
+    return rememberResolved(query, { found: false });
 }
 
 /**

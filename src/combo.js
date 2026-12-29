@@ -19,7 +19,9 @@ function escapeHtml(value) {
     return String(value)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
 function createList() {
@@ -83,10 +85,10 @@ function isInputVisible(input) {
  * Attach a typeahead dropdown to an existing <input>.
  * The list lives on document.body so panel overflow cannot clip it.
  * @param {HTMLInputElement} input
- * @param {{ onCommit?: (value: string) => void }} [options]
+ * @param {{ onCommit?: (value: string) => void, getExtraModels?: () => string[] }} [options]
  * @returns {{ close: () => void, refresh: () => void, destroy: () => void }}
  */
-export function attachModelCombo(input, { onCommit } = {}) {
+export function attachModelCombo(input, { onCommit, getExtraModels } = {}) {
     const list = createList();
     let matches = [];
     let activeIndex = -1;
@@ -132,7 +134,8 @@ export function attachModelCombo(input, { onCommit } = {}) {
     }
 
     function refresh() {
-        matches = searchModels(input.value).slice(0, MAX_OPTIONS);
+        const extras = typeof getExtraModels === 'function' ? getExtraModels() : [];
+        matches = searchModels(input.value, MAX_OPTIONS, extras);
         activeIndex = matches.length ? 0 : -1;
         renderOptions(list, matches, activeIndex);
         open();
@@ -149,17 +152,21 @@ export function attachModelCombo(input, { onCommit } = {}) {
         if (matches.length === 0) {
             return;
         }
+        const prevIndex = activeIndex;
         activeIndex = (activeIndex + step + matches.length) % matches.length;
+        const options = list.children;
+        if (options && options.length === matches.length) {
+            options[prevIndex]?.classList?.remove('tm-active');
+            const nextEl = options[activeIndex];
+            nextEl?.classList?.add('tm-active');
+            nextEl?.scrollIntoView?.({ block: 'nearest' });
+            return;
+        }
         renderOptions(list, matches, activeIndex);
         list.querySelector('.tm-active')?.scrollIntoView({ block: 'nearest' });
     }
 
-    input.addEventListener('input', refresh);
-    input.addEventListener('focus', refresh);
-    // re-clicking an already focused input must reopen the list too
-    input.addEventListener('click', refresh);
-
-    input.addEventListener('keydown', event => {
+    const onKeyDown = event => {
         if (event.key === 'ArrowDown') {
             event.preventDefault();
             move(1);
@@ -173,28 +180,44 @@ export function attachModelCombo(input, { onCommit } = {}) {
                 selectActive();
             }
         } else if (event.key === 'Escape') {
-            close();
+            if (isOpen) {
+                event.stopPropagation();
+                close();
+            }
         }
-    });
+    };
 
-    // mousedown + preventDefault keeps focus in the input, so the click lands.
-    list.addEventListener('mousedown', event => {
+    const onListMouseDown = event => {
         const option = event.target.closest('.tm-combo-option');
         if (!option) {
             return;
         }
         event.preventDefault();
         commit(option.dataset.model);
-    });
+    };
+
+    input.addEventListener('input', refresh);
+    input.addEventListener('focus', refresh);
+    // re-clicking an already focused input must reopen the list too
+    input.addEventListener('click', refresh);
+    input.addEventListener('keydown', onKeyDown);
+
+    // mousedown + preventDefault keeps focus in the input, so the click lands.
+    list.addEventListener('mousedown', onListMouseDown);
 
     input.addEventListener('blur', close);
     window.addEventListener('resize', onWindowChange);
-    window.addEventListener('scroll', onWindowChange, true);
+    window.addEventListener('scroll', onWindowChange, { capture: true, passive: true });
 
     function destroy() {
         close();
+        input.removeEventListener('input', refresh);
+        input.removeEventListener('focus', refresh);
+        input.removeEventListener('click', refresh);
+        input.removeEventListener('keydown', onKeyDown);
+        input.removeEventListener('blur', close);
         window.removeEventListener('resize', onWindowChange);
-        window.removeEventListener('scroll', onWindowChange, true);
+        window.removeEventListener('scroll', onWindowChange, { capture: true });
         list.remove();
     }
 
