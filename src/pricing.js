@@ -316,11 +316,24 @@ function rememberResolved(query, result) {
     return result;
 }
 
+function considerFuzzyCandidate(best, entry, matchLength, queryContainsKey) {
+    if (matchLength < MIN_FUZZY_LENGTH) {
+        return best;
+    }
+    if (!best
+        || matchLength > best.matchLength
+        || (matchLength === best.matchLength && queryContainsKey && !best.queryContainsKey)) {
+        return { ...entry, matchLength, queryContainsKey };
+    }
+    return best;
+}
+
 /**
  * Resolve a model name to a price entry (memoized per loaded catalogue).
  * 1. case-insensitive exact match
  * 2. tail segment match (strip `provider/` prefix)
- * 3. bidirectional contains, longest match (>= 6 chars), flagged fuzzy
+ * 3. bidirectional contains on both full keys and provider-stripped tails
+ *    (>= 6 chars, longest match wins), flagged fuzzy
  */
 export function resolvePrice(model) {
     if (!byKey.size || !model) {
@@ -350,12 +363,26 @@ export function resolvePrice(model) {
         if (key.length < MIN_FUZZY_LENGTH) {
             continue;
         }
-        if (query.includes(key) || key.includes(query)) {
-            if (!best || key.length > best.matchLength) {
-                best = { ...entry, matchLength: key.length };
+        if (query.includes(key)) {
+            best = considerFuzzyCandidate(best, entry, key.length, true);
+        } else if (key.includes(query)) {
+            best = considerFuzzyCandidate(best, entry, query.length, false);
+        }
+    }
+
+    if (tail && tail.length >= MIN_FUZZY_LENGTH) {
+        for (const [entryTail, entry] of byTail) {
+            if (entryTail.length < MIN_FUZZY_LENGTH) {
+                continue;
+            }
+            if (tail.includes(entryTail)) {
+                best = considerFuzzyCandidate(best, entry, entryTail.length, true);
+            } else if (entryTail.includes(tail)) {
+                best = considerFuzzyCandidate(best, entry, tail.length, false);
             }
         }
     }
+
     if (best) {
         return rememberResolved(query, { found: true, fuzzy: true, ...best });
     }
@@ -463,16 +490,155 @@ function findRedirectTarget(list, lowerName) {
     return hit ? String(hit.to ?? '').trim() : '';
 }
 
+function escapeRegex(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Match a model name against a fuzzy rule pattern (case-insensitive).
+ * Supports substring matching as well as `*` wildcard globs.
+ */
+export function matchesFuzzyPattern(modelName, pattern) {
+    const target = String(modelName ?? '').trim().toLowerCase();
+    const raw = String(pattern ?? '').trim().toLowerCase();
+    if (!target || !raw) {
+        return false;
+    }
+    if (!raw.includes('*')) {
+        return target.includes(raw);
+    }
+    const regexStr = raw.split('*').map(escapeRegex).join('.*');
+    try {
+        return new RegExp(regexStr).test(target);
+    } catch {
+        return false;
+    }
+}
+
+function fuzzyPatternSpecificity(pattern) {
+    return String(pattern ?? '').trim().replace(/\*/g, '').length;
+}
+
+/** Find the most specific enabled fuzzy rule matching `modelName`. */
+export function findMatchingFuzzyRule(modelName, fuzzyModels) {
+    if (!Array.isArray(fuzzyModels) || !modelName) {
+        return null;
+    }
+    let best = null;
+    let bestScore = -1;
+    for (const rule of fuzzyModels) {
+        if (!rule || rule.enabled === false) {
+            continue;
+        }
+        const pattern = String(rule.pattern ?? '').trim();
+        if (!pattern || !matchesFuzzyPattern(modelName, pattern)) {
+            continue;
+        }
+        const score = fuzzyPatternSpecificity(pattern);
+        if (score > bestScore) {
+            best = rule;
+            bestScore = score;
+        }
+    }
+    return best;
+}
+
+function resolveAutoBaseForFuzzy(rule, { customModels = [], sampleModel = '' } = {}) {
+    const explicitTarget = String(rule?.targetModel ?? '').trim();
+    if (explicitTarget) {
+        const customTarget = findCustomModel(customModels, explicitTarget.toLowerCase());
+        if (customTarget) {
+            return { found: true, model: customTarget.name, price: customPrice(customTarget), source: 'custom-target' };
+        }
+        const fromTarget = resolvePrice(explicitTarget);
+        if (fromTarget.found) {
+            return { found: true, model: fromTarget.key, price: fromTarget, source: 'target' };
+        }
+        return { found: false, model: explicitTarget, price: null, source: 'target-missing' };
+    }
+
+    const sample = String(sampleModel ?? '').trim();
+    if (sample) {
+        const fromSample = resolvePrice(sample);
+        if (fromSample.found) {
+            return { found: true, model: fromSample.key, price: fromSample, source: 'auto' };
+        }
+    }
+
+    const cleanPattern = String(rule?.pattern ?? '').trim().replace(/\*+/g, '');
+    if (cleanPattern) {
+        const fromPattern = resolvePrice(cleanPattern);
+        if (fromPattern.found) {
+            return { found: true, model: fromPattern.key, price: fromPattern, source: 'auto' };
+        }
+    }
+
+    return { found: false, model: '', price: null, source: 'none' };
+}
+
+/**
+ * Preview / evaluate a single fuzzy model rule: computes its automatic match
+ * result from the catalogue AND merges any partial user overrides on top.
+ * Unedited fields inherit the automatic match; edited fields win.
+ */
+export function previewFuzzyRule(rule, { customModels = [], sampleModel = '' } = {}) {
+    const autoBase = resolveAutoBaseForFuzzy(
+        { pattern: rule?.pattern, targetModel: '' },
+        { customModels, sampleModel },
+    );
+    const activeBase = String(rule?.targetModel ?? '').trim()
+        ? resolveAutoBaseForFuzzy(rule, { customModels, sampleModel })
+        : autoBase;
+
+    const uInput = toPerToken(rule?.input);
+    const uOutput = toPerToken(rule?.output);
+    const uCacheRead = toPerToken(rule?.cacheRead);
+    const uCacheWrite = toPerToken(rule?.cacheWrite);
+    const hasPriceOverride = uInput !== null || uOutput !== null || uCacheRead !== null || uCacheWrite !== null;
+    const hasTargetOverride = Boolean(String(rule?.targetModel ?? '').trim());
+    const hasOverride = hasPriceOverride || hasTargetOverride;
+
+    const basePrice = activeBase.found ? activeBase.price : null;
+    const matched = Boolean(basePrice || hasPriceOverride);
+    const effectivePrice = matched
+        ? {
+            inputCost: uInput ?? basePrice?.inputCost ?? 0,
+            outputCost: uOutput ?? basePrice?.outputCost ?? 0,
+            cacheReadCost: uCacheRead !== null ? uCacheRead : (basePrice?.cacheReadCost ?? null),
+            cacheWriteCost: uCacheWrite !== null ? uCacheWrite : (basePrice?.cacheWriteCost ?? null),
+        }
+        : null;
+
+    const effectiveModel = activeBase.found
+        ? activeBase.model
+        : (String(rule?.targetModel ?? '').trim() || String(rule?.pattern ?? '').trim());
+
+    return {
+        matched,
+        hasOverride,
+        hasPriceOverride,
+        hasTargetOverride,
+        autoModel: autoBase.found ? autoBase.model : '',
+        autoPrice: autoBase.found ? autoBase.price : null,
+        baseModel: activeBase.found ? activeBase.model : '',
+        basePrice,
+        effectiveModel,
+        effectivePrice,
+    };
+}
+
 /**
  * Resolve how a captured model name should be billed.
  *
+ * Priority:
+ *  1. Enabled exact-match custom model
+ *  2. Redirect (`from` -> `to`, resolving `to` through custom -> fuzzy -> catalogue)
+ *  3. Enabled fuzzy-match rule (auto-matched base + partial user overrides)
+ *
  * @param {string} model captured model name
- * @param {{ customModels?: Array, modelRedirects?: Array }} settings
- * @returns {{ found: false }
- *   | { found: true, type: 'custom', model: string, price: object, redirectedFrom: string|null }
- *   | { found: true, type: 'catalogue', model: string, price: null, redirectedFrom: string|null }}
+ * @param {{ customModels?: Array, modelRedirects?: Array, fuzzyModels?: Array }} settings
  */
-export function resolveBillingTarget(model, { customModels = [], modelRedirects = [] } = {}) {
+export function resolveBillingTarget(model, { customModels = [], modelRedirects = [], fuzzyModels = [] } = {}) {
     const name = String(model ?? '').trim();
     const lower = name.toLowerCase();
     if (!lower) {
@@ -490,7 +656,38 @@ export function resolveBillingTarget(model, { customModels = [], modelRedirects 
         if (customTarget) {
             return { found: true, type: 'custom', model: customTarget.name, price: customPrice(customTarget), redirectedFrom: name };
         }
+        const fuzzyTarget = findMatchingFuzzyRule(target, fuzzyModels);
+        if (fuzzyTarget) {
+            const evaluated = previewFuzzyRule(fuzzyTarget, { customModels, sampleModel: target });
+            if (evaluated.matched) {
+                return {
+                    found: true,
+                    type: 'fuzzy',
+                    model: evaluated.effectiveModel || target,
+                    price: evaluated.effectivePrice,
+                    redirectedFrom: name,
+                    fuzzyPattern: fuzzyTarget.pattern,
+                    hasOverride: evaluated.hasOverride,
+                };
+            }
+        }
         return { found: true, type: 'catalogue', model: target, price: null, redirectedFrom: name };
+    }
+
+    const fuzzyRule = findMatchingFuzzyRule(name, fuzzyModels);
+    if (fuzzyRule) {
+        const evaluated = previewFuzzyRule(fuzzyRule, { customModels, sampleModel: name });
+        if (evaluated.matched) {
+            return {
+                found: true,
+                type: 'fuzzy',
+                model: evaluated.effectiveModel || name,
+                price: evaluated.effectivePrice,
+                redirectedFrom: null,
+                fuzzyPattern: fuzzyRule.pattern,
+                hasOverride: evaluated.hasOverride,
+            };
+        }
     }
 
     return { found: false };

@@ -961,3 +961,372 @@ export function clearChatTokenData() {
 export function clearAllTokenData() {
     clearChatTokenData();
 }
+
+/* ------------------------------------------------------------------ *
+ * Import (JSON / CSV exported by this extension)
+ * ------------------------------------------------------------------ */
+
+const IMPORT_KIND_MAP = Object.freeze({
+    main: 'main',
+    主生成: 'main',
+    主: 'main',
+    plot: 'plot',
+    剧情推进: 'plot',
+    剧情: 'plot',
+    fill: 'fill',
+    填表: 'fill',
+    other: 'other',
+    其他: 'other',
+});
+
+const CSV_HEADER_ALIASES = Object.freeze({
+    id: 'id',
+    时间: 'ts',
+    time: 'ts',
+    ts: 'ts',
+    timestamp: 'ts',
+    分类: 'kind',
+    类型: 'kind',
+    kind: 'kind',
+    category: 'kind',
+    楼层: 'floor',
+    floor: 'floor',
+    请求模型: 'model',
+    模型: 'model',
+    model: 'model',
+    输入: 'input',
+    input: 'input',
+    prompt_tokens: 'input',
+    输出: 'output',
+    output: 'output',
+    completion_tokens: 'output',
+    缓存命中: 'cachedInput',
+    缓读: 'cachedInput',
+    cachedinput: 'cachedInput',
+    cached_input: 'cachedInput',
+    cached: 'cachedInput',
+    缓存写入: 'cacheWriteInput',
+    缓写: 'cacheWriteInput',
+    cachewriteinput: 'cacheWriteInput',
+    cache_write_input: 'cacheWriteInput',
+    cachewrite: 'cacheWriteInput',
+});
+
+/** RFC 4180 CSV parser supporting quoted commas, doubled quotes and embedded newlines. */
+function parseCsvRows(source) {
+    const rows = [];
+    let row = [];
+    let field = '';
+    let inQuotes = false;
+
+    for (let i = 0; i < source.length; i++) {
+        const ch = source[i];
+        if (inQuotes) {
+            if (ch === '"') {
+                if (source[i + 1] === '"') {
+                    field += '"';
+                    i += 1;
+                } else {
+                    inQuotes = false;
+                }
+            } else {
+                field += ch;
+            }
+            continue;
+        }
+
+        if (ch === '"' && field.length === 0) {
+            inQuotes = true;
+        } else if (ch === ',') {
+            row.push(field);
+            field = '';
+        } else if (ch === '\r') {
+            if (source[i + 1] === '\n') {
+                i += 1;
+            }
+            row.push(field);
+            rows.push(row);
+            row = [];
+            field = '';
+        } else if (ch === '\n') {
+            row.push(field);
+            rows.push(row);
+            row = [];
+            field = '';
+        } else {
+            field += ch;
+        }
+    }
+
+    if (field.length > 0 || row.length > 0) {
+        row.push(field);
+        rows.push(row);
+    }
+
+    return rows.filter(cells => cells.some(cell => cell.trim() !== ''));
+}
+
+function parseImportCount(value, { allowNull = false } = {}) {
+    if (value === null || value === undefined) {
+        return allowNull ? null : 0;
+    }
+    const raw = String(value).trim();
+    if (!raw || raw === '—' || raw === '-') {
+        return allowNull ? null : 0;
+    }
+    const num = Number(raw.replace(/,/g, ''));
+    if (!Number.isFinite(num) || num < 0) {
+        return allowNull ? null : 0;
+    }
+    return Math.round(num);
+}
+
+function parseImportFloor(value) {
+    if (value === null || value === undefined) {
+        return null;
+    }
+    if (Number.isInteger(value) && value >= 0) {
+        return value;
+    }
+    const raw = String(value).trim();
+    if (!raw || raw === '—' || raw === '-' || raw === '未归层') {
+        return null;
+    }
+    const cleaned = raw.replace(/^#/, '').replace(/楼$/, '').trim();
+    if (!/^\d+$/.test(cleaned)) {
+        return null;
+    }
+    return Number(cleaned);
+}
+
+function parseImportTs(value) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        return Math.round(value);
+    }
+    const raw = String(value ?? '').trim();
+    if (!raw) {
+        return Date.now();
+    }
+    if (/^\d+$/.test(raw)) {
+        const num = Number(raw);
+        if (Number.isFinite(num) && num > 0) {
+            return Math.round(num);
+        }
+    }
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : Date.now();
+}
+
+function parseImportKind(value) {
+    const key = String(value ?? '').trim().toLowerCase();
+    return IMPORT_KIND_MAP[key] ?? IMPORT_KIND_MAP[String(value ?? '').trim()] ?? 'other';
+}
+
+function normalizeImportedRecord(raw) {
+    if (!raw || typeof raw !== 'object') {
+        return null;
+    }
+    const modelRaw = String(raw.model ?? '').trim();
+    return {
+        ts: parseImportTs(raw.ts),
+        kind: parseImportKind(raw.kind),
+        floor: parseImportFloor(raw.floor),
+        model: modelRaw === '—' ? '' : modelRaw,
+        input: parseImportCount(raw.input, { allowNull: true }),
+        output: parseImportCount(raw.output, { allowNull: true }),
+        cachedInput: parseImportCount(raw.cachedInput, { allowNull: false }),
+        cacheWriteInput: parseImportCount(raw.cacheWriteInput, { allowNull: false }),
+    };
+}
+
+/**
+ * Parse a JSON log or CSV table exported by this extension into normalized
+ * request records (costs are never imported and are recomputed at display time).
+ * @param {string} rawText
+ * @param {string} [filename]
+ * @returns {{ ok: true, format: 'json'|'csv', records: Array<object> } | { ok: false, error: string }}
+ */
+export function parseImportedText(rawText, filename = '') {
+    const source = String(rawText ?? '').replace(/^\uFEFF/, '');
+    const trimmed = source.trim();
+    if (!trimmed) {
+        return { ok: false, error: '文件内容为空' };
+    }
+
+    const looksJson = trimmed[0] === '{' || trimmed[0] === '[' || /\.json$/i.test(filename);
+    if (looksJson) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            const list = Array.isArray(parsed)
+                ? parsed
+                : (Array.isArray(parsed?.requests) ? parsed.requests : null);
+            if (!list) {
+                return { ok: false, error: 'JSON 缺少 requests 流水数组' };
+            }
+            const records = list.map(normalizeImportedRecord).filter(Boolean);
+            return { ok: true, format: 'json', records };
+        } catch (error) {
+            if (/\.json$/i.test(filename) || trimmed[0] === '{' || trimmed[0] === '[') {
+                return { ok: false, error: `JSON 解析失败：${error.message}` };
+            }
+        }
+    }
+
+    const rows = parseCsvRows(source);
+    if (rows.length < 1) {
+        return { ok: false, error: 'CSV 文件为空' };
+    }
+
+    const headerCells = rows[0].map(cell => cell.trim());
+    const colMap = new Map();
+    headerCells.forEach((header, idx) => {
+        const lower = header.toLowerCase();
+        const key = CSV_HEADER_ALIASES[header] ?? CSV_HEADER_ALIASES[lower];
+        if (key && !colMap.has(key)) {
+            colMap.set(key, idx);
+        }
+    });
+
+    if (!colMap.has('kind') && !colMap.has('input') && !colMap.has('output') && !colMap.has('model')) {
+        return { ok: false, error: '无法识别的 CSV 表头，请导入本插件导出的 CSV 表格' };
+    }
+
+    const records = [];
+    for (let r = 1; r < rows.length; r++) {
+        const cells = rows[r];
+        const raw = {};
+        for (const [field, colIdx] of colMap) {
+            raw[field] = cells[colIdx] ?? '';
+        }
+        const normalized = normalizeImportedRecord(raw);
+        if (normalized) {
+            records.push(normalized);
+        }
+    }
+
+    return { ok: true, format: 'csv', records };
+}
+
+function importSignature(entry) {
+    return [
+        toNumber(entry.ts),
+        entry.kind,
+        Number.isInteger(entry.floor) ? entry.floor : '',
+        entry.model || '',
+        entry.input === null ? '' : toNumber(entry.input),
+        entry.output === null ? '' : toNumber(entry.output),
+        toNumber(entry.cachedInput),
+        toNumber(entry.cacheWriteInput),
+    ].join('|');
+}
+
+function rebuildSnapshotsFromLog() {
+    const context = ctx();
+    if (!context?.chatMetadata) {
+        return;
+    }
+    const chat = context.chat ?? [];
+    const log = getRequestLog();
+
+    for (const message of chat) {
+        const existing = isTrackable(message) ? getMessageTokens(message) : null;
+        if (existing) {
+            attach(message, buildData({
+                input: existing.input,
+                output: existing.output,
+                aux: emptyAux(),
+                ts: existing.ts,
+            }));
+        }
+    }
+    delete context.chatMetadata[UNATTRIBUTED_KEY];
+
+    const lastMainByFloor = new Map();
+    for (const entry of log) {
+        if (entry.kind === 'main') {
+            if (Number.isInteger(entry.floor)) {
+                lastMainByFloor.set(entry.floor, entry);
+            }
+            continue;
+        }
+        if (AUX_CATEGORIES.includes(entry.kind)) {
+            addAuxToSnapshot(entry.kind, entry.floor, entry.model, entry.input, entry.output);
+        }
+    }
+
+    for (const [floor, entry] of lastMainByFloor) {
+        const message = chat[floor];
+        if (!isTrackable(message)) {
+            continue;
+        }
+        const existing = getMessageTokens(message) ?? {};
+        attach(message, buildData({
+            input: entry.input,
+            output: entry.output ?? existing.output ?? null,
+            aux: existing.aux,
+            ts: entry.ts,
+        }));
+    }
+}
+
+/**
+ * Import normalized request records into the active chat.
+ *  - `mode: 'merge'`: appends records not already present (count-based dedupe)
+ *  - `mode: 'replace'`: replaces the current chat's request log with `records`
+ * @param {Array<object>} records
+ * @param {{ mode?: 'merge'|'replace' }} [options]
+ * @returns {Promise<{ imported: number, skipped: number, total: number }>}
+ */
+export async function importRequests(records, { mode = 'merge' } = {}) {
+    const context = ctx();
+    if (!context?.chatMetadata || !Array.isArray(records)) {
+        return { imported: 0, skipped: 0, total: 0 };
+    }
+
+    if (mode === 'replace') {
+        context.chatMetadata[REQUESTS_KEY] = [];
+        delete context.chatMetadata[UNATTRIBUTED_KEY];
+        for (const message of context.chat ?? []) {
+            if (message?.extra && Object.hasOwn(message.extra, DATA_KEY)) {
+                delete message.extra[DATA_KEY];
+            }
+        }
+    }
+
+    const log = getRequestLog();
+    const existingCounts = new Map();
+    let nextId = 0;
+    for (const entry of log) {
+        nextId = Math.max(nextId, toNumber(entry.id));
+        if (mode === 'merge') {
+            const sig = importSignature(entry);
+            existingCounts.set(sig, (existingCounts.get(sig) ?? 0) + 1);
+        }
+    }
+
+    let imported = 0;
+    let skipped = 0;
+    for (const raw of records) {
+        const normalized = normalizeImportedRecord(raw);
+        if (!normalized) {
+            continue;
+        }
+        if (mode === 'merge') {
+            const sig = importSignature(normalized);
+            const seen = existingCounts.get(sig) ?? 0;
+            if (seen > 0) {
+                existingCounts.set(sig, seen - 1);
+                skipped += 1;
+                continue;
+            }
+        }
+        nextId += 1;
+        log.push({ id: nextId, ...normalized });
+        imported += 1;
+    }
+
+    log.sort((a, b) => (a.ts - b.ts) || (a.id - b.id));
+    rebuildSnapshotsFromLog();
+    await flushSave();
+    return { imported, skipped, total: log.length };
+}

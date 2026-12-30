@@ -5,9 +5,9 @@
  * floor stay visible) and the extension settings.
  */
 
-import { listRequests, recomputeChat, clearChatTokenData, patchRequest, patchRequestsBatch, deleteRequest } from './store.js';
+import { listRequests, recomputeChat, clearChatTokenData, patchRequest, patchRequestsBatch, deleteRequest, parseImportedText, importRequests } from './store.js';
 import { setMarkerConfig, rescanAuxFrames } from './interceptor.js';
-import { getPriceMeta, updatePrices, computeCost, computeCostFromPrice, resolveBillingTarget, resolvePrice } from './pricing.js';
+import { getPriceMeta, updatePrices, computeCost, computeCostFromPrice, resolveBillingTarget, resolvePrice, previewFuzzyRule, findMatchingFuzzyRule } from './pricing.js';
 import { attachModelCombo } from './combo.js';
 
 const MODULE_NAME = 'token_monitor';
@@ -51,6 +51,7 @@ const defaultSettings = Object.freeze({
     bgOpacity: DEFAULT_BG_OPACITY,
     modelRedirects: [],
     customModels: [],
+    fuzzyModels: [],
 });
 
 const AUX_MODEL_SETTINGS = { plot: 'plotModel', fill: 'fillModel', other: 'fillModel' };
@@ -58,12 +59,14 @@ const AUX_MODEL_SETTINGS = { plot: 'plotModel', fill: 'fillModel', other: 'fillM
 let bound = false;
 let combos = [];
 let redirectCombos = [];
+let fuzzyCombos = [];
 let windowCleanup = [];
 let registeredSlashCommand = null;
 let visibleRequestLimit = REQUEST_PAGE_SIZE;
 let settingsDirty = false;
 let editingRequestId = null;
 let panelDirty = false;
+let pendingImport = null;
 let latestEntriesById = new Map();
 
 function addWindowListener(type, handler, options) {
@@ -85,12 +88,20 @@ function destroyRedirectCombos() {
     redirectCombos = [];
 }
 
+function destroyFuzzyCombos() {
+    for (const combo of fuzzyCombos) {
+        combo.destroy();
+    }
+    fuzzyCombos = [];
+}
+
 function destroyCombos() {
     for (const combo of combos) {
         combo.destroy();
     }
     combos = [];
     destroyRedirectCombos();
+    destroyFuzzyCombos();
 }
 
 function registerSlashCommand() {
@@ -413,6 +424,7 @@ function recordCost(entry, rate, settings, autoModel = null) {
     const billing = {
         customModels: settings.customModels,
         modelRedirects: settings.modelRedirects,
+        fuzzyModels: settings.fuzzyModels,
     };
 
     for (const candidate of candidates) {
@@ -420,11 +432,15 @@ function recordCost(entry, rate, settings, autoModel = null) {
         let result;
         let pricingModel = candidate.model;
         let redirectedFrom = null;
+        let fuzzyPattern = null;
+        let hasFuzzyOverride = false;
 
-        if (target.found && target.type === 'custom') {
+        if (target.found && (target.type === 'custom' || target.type === 'fuzzy')) {
             result = computeCostFromPrice({ ...usage, price: target.price });
             pricingModel = target.model;
             redirectedFrom = target.redirectedFrom;
+            fuzzyPattern = target.fuzzyPattern ?? null;
+            hasFuzzyOverride = Boolean(target.hasOverride);
         } else {
             const model = target.found ? target.model : candidate.model;
             result = computeCost({ ...usage, model });
@@ -433,11 +449,29 @@ function recordCost(entry, rate, settings, autoModel = null) {
         }
 
         if (result.found) {
-            return { found: true, cost: result.cost, source: candidate.source, pricingModel, redirectedFrom, price: result.price };
+            return {
+                found: true,
+                cost: result.cost,
+                source: candidate.source,
+                pricingModel,
+                redirectedFrom,
+                fuzzyPattern,
+                hasFuzzyOverride,
+                price: result.price,
+            };
         }
     }
 
-    return { found: false, cost: null, source: null, pricingModel: '', redirectedFrom: null, price: null };
+    return {
+        found: false,
+        cost: null,
+        source: null,
+        pricingModel: '',
+        redirectedFrom: null,
+        fuzzyPattern: null,
+        hasFuzzyOverride: false,
+        price: null,
+    };
 }
 
 function priceAllEntries(entries, rate, settings) {
@@ -507,6 +541,7 @@ function addMenuEntry() {
 const ICONS = Object.freeze({
     brand: '<svg class="tm-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13V8.5M6.5 13V4.5M10.5 13V6.5M14 13V2.5"/></svg>',
     export: '<svg class="tm-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7M5.2 5.3 8 2.5l2.8 2.8M3 10.5v2a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-2"/></svg>',
+    import: '<svg class="tm-svg tm-svg-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 9.5v-7M5.2 6.7 8 9.5l2.8-2.8M3 10.5v2a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-2"/></svg>',
     settings: '<svg class="tm-svg" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.76 3.76l1 1M11.24 11.24l1 1M12.24 3.76l-1 1M4.76 11.24l-1 1"/></svg>',
     chevron: '<svg class="tm-svg tm-chevron-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.2 6.2 8 10l3.8-3.8"/></svg>',
     close: '<svg class="tm-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.2 4.2 11.8 11.8M11.8 4.2 4.2 11.8"/></svg>',
@@ -524,7 +559,7 @@ function buildPanelSkeleton() {
         <div class="tm-header">
             <span class="tm-title">${ICONS.brand}<span>Token 统计</span></span>
             <span class="tm-header-actions">
-                <button type="button" class="tm-icon tm-export-btn" id="tm-export-toggle" title="复制汇总 / 导出数据" aria-label="导出">${ICONS.export}</button>
+                <button type="button" class="tm-icon tm-export-btn" id="tm-export-toggle" title="导出 / 导入数据" aria-label="导出或导入">${ICONS.export}</button>
                 <button type="button" class="tm-icon tm-gear" id="tm-settings-toggle" title="设置" aria-label="设置">${ICONS.settings}</button>
                 <button type="button" class="tm-icon tm-collapse" title="折叠 / 展开" aria-label="折叠">${ICONS.chevron}</button>
                 <button type="button" class="tm-icon tm-close" title="隐藏面板" aria-label="隐藏">${ICONS.close}</button>
@@ -534,11 +569,22 @@ function buildPanelSkeleton() {
             <button type="button" class="tm-export-item" data-export="markdown">${ICONS.copy}<span>复制 Markdown 汇总</span></button>
             <button type="button" class="tm-export-item" data-export="json">${ICONS.json}<span>导出 JSON 流水</span></button>
             <button type="button" class="tm-export-item" data-export="csv">${ICONS.csv}<span>导出 CSV 表格</span></button>
+            <div class="tm-export-divider"></div>
+            <button type="button" class="tm-export-item" data-export="import">${ICONS.import}<span>导入 JSON / CSV</span></button>
         </div>
+        <input type="file" id="tm-import-file" class="tm-hidden" accept=".json,.csv,application/json,text/csv">
         <div class="tm-body">
             <div class="tm-price-banner tm-hidden" id="tm-price-banner">
                 <span>尚未加载价格库，费用暂无法估算</span>
                 <button type="button" class="tm-banner-btn" id="tm-banner-update-prices">立即更新</button>
+            </div>
+            <div class="tm-import-bar tm-hidden" id="tm-import-confirm">
+                <div class="tm-import-info" id="tm-import-info"></div>
+                <div class="tm-import-actions">
+                    <button type="button" class="tm-edit-btn tm-edit-save" data-import-mode="merge">合并导入（去重）</button>
+                    <button type="button" class="tm-edit-btn tm-edit-del" data-import-mode="replace">覆盖当前聊天</button>
+                    <button type="button" class="tm-edit-btn" data-import-mode="cancel">取消</button>
+                </div>
             </div>
             <div class="tm-total" id="tm-total"></div>
             <div class="tm-tabbar" id="tm-tabbar">
@@ -618,14 +664,39 @@ function buildPanelSkeleton() {
                     <button type="button" class="menu_button tm-add tm-reset-theme" id="tm-reset-theme">恢复默认外观</button>
                     <button type="button" class="menu_button tm-add tm-reset-theme" id="tm-reset-layout">重置窗口位置</button>
                 </div>
-                <div class="tm-settings-section">模型重定向</div>
-                <div class="tm-subnote">将读取到的模型名按目标模型计费（如 deepseek-v4-flash → deepseek-v4.1-flash）</div>
-                <div class="tm-model-list" id="tm-redirect-list"></div>
-                <button type="button" class="menu_button tm-add" id="tm-add-redirect">＋ 添加重定向</button>
-                <div class="tm-settings-section">自定义模型</div>
-                <div class="tm-subnote">名称完全一致且启用时按自定义费率计费（单位：美元 / 百万 token）</div>
-                <div class="tm-model-list" id="tm-custom-list"></div>
-                <button type="button" class="menu_button tm-add" id="tm-add-custom">＋ 添加自定义模型</button>
+                <div class="tm-collapsible tm-collapsed" id="tm-sec-redirects" data-section="redirects">
+                    <button type="button" class="tm-collapsible-head" aria-expanded="false">
+                        <span class="tm-collapsible-title">模型重定向<span class="tm-collapsible-count" id="tm-count-redirects">0</span></span>
+                        ${ICONS.chevron}
+                    </button>
+                    <div class="tm-collapsible-body">
+                        <div class="tm-subnote">将读取到的模型名按目标模型计费（如 deepseek-v4-flash → deepseek-v4.1-flash）</div>
+                        <div class="tm-model-list" id="tm-redirect-list"></div>
+                        <button type="button" class="menu_button tm-add" id="tm-add-redirect">＋ 添加重定向</button>
+                    </div>
+                </div>
+                <div class="tm-collapsible tm-collapsed" id="tm-sec-custom" data-section="custom">
+                    <button type="button" class="tm-collapsible-head" aria-expanded="false">
+                        <span class="tm-collapsible-title">自定义模型<span class="tm-collapsible-count" id="tm-count-custom">0</span></span>
+                        ${ICONS.chevron}
+                    </button>
+                    <div class="tm-collapsible-body">
+                        <div class="tm-subnote">名称完全一致且启用时按自定义费率计费（单位：美元 / 百万 token）</div>
+                        <div class="tm-model-list" id="tm-custom-list"></div>
+                        <button type="button" class="menu_button tm-add" id="tm-add-custom">＋ 添加自定义模型</button>
+                    </div>
+                </div>
+                <div class="tm-collapsible tm-collapsed" id="tm-sec-fuzzy" data-section="fuzzy">
+                    <button type="button" class="tm-collapsible-head" aria-expanded="false">
+                        <span class="tm-collapsible-title">模糊匹配模型<span class="tm-collapsible-count" id="tm-count-fuzzy">0</span></span>
+                        ${ICONS.chevron}
+                    </button>
+                    <div class="tm-collapsible-body">
+                        <div class="tm-subnote">自动识别未精确命中的模型（支持关键词与 * 通配符）；留空字段自动沿用价格库匹配结果，任意填写即可只覆盖对应价格或目标模型（美元 / 百万 token）</div>
+                        <div class="tm-model-list" id="tm-fuzzy-list"></div>
+                        <button type="button" class="menu_button tm-add" id="tm-add-fuzzy">＋ 添加模糊匹配</button>
+                    </div>
+                </div>
                 <div class="tm-settings-section">批量修正数值</div>
                 <div class="tm-subnote">用于回填历史记录的错误数值；新记录会自动采用 API 返回的真实 usage</div>
                 <div class="tm-batch-row">
@@ -658,7 +729,7 @@ function buildPanelSkeleton() {
                 <button type="button" class="menu_button tm-add" id="tm-batch-apply">应用批量修正</button>
                 <div class="tm-price-status" id="tm-price-status">未加载价格库</div>
                 <div class="tm-actions">
-                    <div id="tm-save-settings" class="menu_button tm-action-primary" title="保存模型、汇率、分类标记、重定向与自定义模型，并按新配置重新计算全部请求的费用（外观已自动保存）">保存设置</div>
+                    <div id="tm-save-settings" class="menu_button tm-action-primary" title="保存模型、汇率、分类标记、重定向、自定义模型与模糊匹配规则，并按新配置重新计算全部请求的费用（外观已自动保存）">保存设置</div>
                     <div id="tm-update-prices" class="menu_button" title="从 LiteLLM 官方价格库拉取最新模型价格并缓存到本地（需联网）">更新价格库</div>
                     <div id="tm-recount" class="menu_button" title="按当前聊天内容重新分词，统计所有楼层的 token 消耗">重新统计</div>
                     <div id="tm-refresh" class="menu_button" title="重新扫描附加调用（剧情 / 填表）窗口并刷新面板显示">刷新扫描</div>
@@ -667,7 +738,7 @@ function buildPanelSkeleton() {
                 <details class="tm-help">
                     <summary>按钮说明</summary>
                     <div class="tm-help-body">
-                        <div><b>保存设置</b>：保存模型、汇率、分类标记、重定向与自定义模型，并重算全部费用（外观改动即时自动保存）。</div>
+                        <div><b>保存设置</b>：保存模型、汇率、分类标记、重定向、自定义与模糊匹配配置，并重算全部费用（外观改动即时自动保存）。</div>
                         <div><b>更新价格库</b>：从 LiteLLM 拉取最新模型价格并缓存到本地（需联网）。</div>
                         <div><b>重新统计</b>：按当前聊天内容重新分词，更新各楼层输出 token。</div>
                         <div><b>刷新扫描</b>：重新扫描附加调用窗口并刷新面板显示。</div>
@@ -705,6 +776,11 @@ function bindPanelEvents(panel) {
         // Appearance is applied and persisted live, so closing the page must
         // not revert it; re-syncing keeps the panel in line with the settings.
         if (open) {
+            if (!settingsDirty) {
+                refreshFuzzyListFromSettings();
+            } else {
+                refreshAllFuzzyRowPreviews();
+            }
             updateAllModelHints();
         } else {
             applyPanelTheme(panel);
@@ -753,6 +829,10 @@ function bindShortcuts(panel, toggleSettings) {
             closeExportMenu();
             return;
         }
+        if (pendingImport) {
+            hideImportConfirm();
+            return;
+        }
         if (editingRequestId !== null) {
             closeActiveRequestEditor();
             return;
@@ -768,9 +848,70 @@ function closeExportMenu() {
     document.getElementById('tm-export-menu')?.classList.add('tm-hidden');
 }
 
+function hideImportConfirm() {
+    pendingImport = null;
+    const bar = document.getElementById('tm-import-confirm');
+    bar?.classList.add('tm-hidden');
+}
+
+function showImportConfirm(parsed, filename, existingCount) {
+    pendingImport = { records: parsed.records, filename, format: parsed.format };
+    const bar = document.getElementById('tm-import-confirm');
+    const info = document.getElementById('tm-import-info');
+    if (info) {
+        const label = filename ? `${filename}（${parsed.format.toUpperCase()}）` : parsed.format.toUpperCase();
+        info.textContent = `已解析 ${label}：共 ${parsed.records.length} 条记录（当前聊天已有 ${existingCount} 条）`;
+    }
+    bar?.classList.remove('tm-hidden');
+}
+
+async function executeImport(records, mode) {
+    hideImportConfirm();
+    const result = await importRequests(records, { mode });
+    refreshPanel({ resetPage: true, force: true });
+    if (!settingsDirty) {
+        refreshFuzzyListFromSettings();
+    }
+    if (typeof toastr !== 'undefined') {
+        if (mode === 'replace') {
+            toastr.success(`已覆盖导入 ${result.imported} 条记录`);
+        } else if (result.skipped > 0) {
+            toastr.success(`已合并导入 ${result.imported} 条记录（跳过 ${result.skipped} 条重复）`);
+        } else {
+            toastr.success(`已导入 ${result.imported} 条记录`);
+        }
+    }
+    return result;
+}
+
+async function handleImportFileText(rawText, filename = '') {
+    const parsed = parseImportedText(rawText, filename);
+    if (!parsed.ok) {
+        if (typeof toastr !== 'undefined') {
+            toastr.error(`导入失败：${parsed.error}`);
+        }
+        return false;
+    }
+    if (parsed.records.length === 0) {
+        if (typeof toastr !== 'undefined') {
+            toastr.warning('文件中没有可导入的流水记录');
+        }
+        return false;
+    }
+    const existingCount = listRequests().length;
+    if (existingCount === 0) {
+        await executeImport(parsed.records, 'merge');
+        return true;
+    }
+    showImportConfirm(parsed, filename, existingCount);
+    return true;
+}
+
 function bindExportMenu(panel) {
     const toggle = document.getElementById('tm-export-toggle');
     const menu = document.getElementById('tm-export-menu');
+    const fileInput = document.getElementById('tm-import-file');
+    const importConfirm = document.getElementById('tm-import-confirm');
     if (!toggle || !menu) {
         return;
     }
@@ -793,7 +934,44 @@ function bindExportMenu(panel) {
             handleExportJson();
         } else if (mode === 'csv') {
             handleExportCsv();
+        } else if (mode === 'import') {
+            if (fileInput) {
+                fileInput.value = '';
+                fileInput.click();
+            }
         }
+    });
+
+    fileInput?.addEventListener('change', async () => {
+        const file = fileInput.files?.[0];
+        if (!file) {
+            return;
+        }
+        try {
+            const text = await file.text();
+            await handleImportFileText(text, file.name);
+        } catch (error) {
+            console.error('[TokenMonitor] import read failed:', error);
+            if (typeof toastr !== 'undefined') {
+                toastr.error('读取导入文件失败');
+            }
+        } finally {
+            fileInput.value = '';
+        }
+    });
+
+    importConfirm?.addEventListener('click', event => {
+        const btn = event.target.closest('[data-import-mode]');
+        if (!btn) {
+            return;
+        }
+        const mode = btn.dataset.importMode;
+        if (mode === 'cancel' || !pendingImport) {
+            hideImportConfirm();
+            return;
+        }
+        const { records } = pendingImport;
+        void executeImport(records, mode === 'replace' ? 'replace' : 'merge');
     });
 
     addWindowListener('click', event => {
@@ -1569,6 +1747,187 @@ function customRowHtml(row) {
         </div>`;
 }
 
+function normalizeFuzzyModels(value) {
+    if (!Array.isArray(value)) {
+        return [];
+    }
+    return value
+        .filter(item => item && typeof item === 'object')
+        .map(item => ({
+            pattern: String(item.pattern ?? ''),
+            targetModel: String(item.targetModel ?? ''),
+            input: item.input ?? '',
+            output: item.output ?? '',
+            cacheRead: item.cacheRead ?? '',
+            cacheWrite: item.cacheWrite ?? '',
+            enabled: item.enabled !== false,
+            auto: Boolean(item.auto),
+            autoPattern: String(item.autoPattern ?? item.pattern ?? ''),
+            sampleModel: String(item.sampleModel ?? ''),
+        }));
+}
+
+function formatPerMillionPlain(perToken) {
+    if (!Number.isFinite(perToken)) {
+        return '';
+    }
+    const perMillion = perToken * 1e6;
+    const text = perMillion.toFixed(4).replace(/\.?0+$/, '');
+    return text || '0';
+}
+
+function fuzzyRowHasOverrides(row) {
+    if (row.auto && String(row.pattern ?? '').trim() !== String(row.autoPattern ?? '').trim()) {
+        return true;
+    }
+    if (row.enabled === false) {
+        return true;
+    }
+    return Boolean(
+        String(row.targetModel ?? '').trim()
+        || String(row.input ?? '').trim() !== ''
+        || String(row.output ?? '').trim() !== ''
+        || String(row.cacheRead ?? '').trim() !== ''
+        || String(row.cacheWrite ?? '').trim() !== ''
+    );
+}
+
+function shouldPersistFuzzyRow(row) {
+    return Boolean(String(row.pattern ?? '').trim()) && (!row.auto || fuzzyRowHasOverrides(row));
+}
+
+function fuzzyRowHtml(row, customModels) {
+    const preview = previewFuzzyRule(row, { customModels, sampleModel: row.sampleModel || row.pattern });
+    const overridden = fuzzyRowHasOverrides(row);
+    const hasCustomPrice = preview.hasPriceOverride;
+    const base = preview.basePrice;
+
+    const targetPlaceholder = preview.autoModel
+        ? `目标模型（自动：${preview.autoModel}）`
+        : '目标模型（留空 = 自动匹配）';
+    const inPh = base ? `输入 自动:${formatPerMillionPlain(base.inputCost)}` : '输入价 /百万';
+    const outPh = base ? `输出 自动:${formatPerMillionPlain(base.outputCost)}` : '输出价 /百万';
+    const crVal = base ? (Number.isFinite(base.cacheReadCost) ? base.cacheReadCost : base.inputCost) : null;
+    const cwVal = base ? (Number.isFinite(base.cacheWriteCost) ? base.cacheWriteCost : base.inputCost) : null;
+    const crPh = crVal !== null ? `缓读 自动:${formatPerMillionPlain(crVal)}` : '缓读价（可选）';
+    const cwPh = cwVal !== null ? `缓写 自动:${formatPerMillionPlain(cwVal)}` : '缓写价（可选）';
+
+    let statusText = '未自动匹配价格库，可指定目标模型或手动填价';
+    if (preview.baseModel) {
+        if (hasCustomPrice) {
+            statusText = `基准：${preview.baseModel}（含手动覆盖）`;
+        } else if (preview.hasTargetOverride) {
+            statusText = `指定目标：${preview.baseModel}`;
+        } else {
+            statusText = `自动匹配：${preview.baseModel}`;
+        }
+    } else if (hasCustomPrice) {
+        statusText = '仅使用手动填写的单价';
+    }
+
+    const badgeText = !overridden ? '自动' : (hasCustomPrice && base ? '部分覆盖' : '已编辑');
+    const badgeCls = overridden ? 'tm-fuzzy-tag-edited' : 'tm-fuzzy-tag-auto';
+    const showReset = overridden;
+
+    return `
+        <div class="tm-model-row tm-fuzzy-row" data-auto="${row.auto ? '1' : '0'}" data-auto-pattern="${escapeHtml(row.autoPattern || row.pattern)}" data-sample-model="${escapeHtml(row.sampleModel || '')}">
+            <div class="tm-fuzzy-top">
+                <input class="text_pole tm-in-pattern" type="text" placeholder="模型名片段或 * 通配符（如 claude-sonnet-4）" value="${escapeHtml(row.pattern)}" spellcheck="false">
+                <span class="tm-fuzzy-tag ${badgeCls}">${badgeText}</span>
+                ${showReset ? '<button type="button" class="tm-row-reset" title="恢复自动匹配（清空手动覆盖）" aria-label="恢复自动">↺</button>' : ''}
+                ${row.auto ? '' : '<button type="button" class="tm-row-del" title="删除该规则" aria-label="删除">✕</button>'}
+            </div>
+            <div class="tm-fuzzy-meta">${escapeHtml(statusText)}</div>
+            <div class="tm-fuzzy-target-row">
+                <input class="text_pole tm-in-target${String(row.targetModel ?? '').trim() ? ' tm-is-override' : ''}" type="text" placeholder="${escapeHtml(targetPlaceholder)}" value="${escapeHtml(row.targetModel)}" spellcheck="false">
+                <label class="tm-mini tm-in-enabled-wrap" title="启用后才应用该模糊匹配规则">
+                    <input type="checkbox" class="tm-in-enabled"${row.enabled ? ' checked' : ''}> 启用
+                </label>
+            </div>
+            <div class="tm-fuzzy-nums">
+                <input class="text_pole tm-in-num tm-in-input${String(row.input ?? '').trim() !== '' ? ' tm-is-override' : ''}" type="number" min="0" step="0.000001" placeholder="${escapeHtml(inPh)}" value="${escapeHtml(row.input)}" title="输入价（美元 / 百万 token，留空则沿用自动匹配）">
+                <input class="text_pole tm-in-num tm-in-output${String(row.output ?? '').trim() !== '' ? ' tm-is-override' : ''}" type="number" min="0" step="0.000001" placeholder="${escapeHtml(outPh)}" value="${escapeHtml(row.output)}" title="输出价（美元 / 百万 token，留空则沿用自动匹配）">
+                <input class="text_pole tm-in-num tm-in-cache-read${String(row.cacheRead ?? '').trim() !== '' ? ' tm-is-override' : ''}" type="number" min="0" step="0.000001" placeholder="${escapeHtml(crPh)}" value="${escapeHtml(row.cacheRead)}" title="缓存读价（美元 / 百万 token，留空则沿用自动匹配）">
+                <input class="text_pole tm-in-num tm-in-cache-write${String(row.cacheWrite ?? '').trim() !== '' ? ' tm-is-override' : ''}" type="number" min="0" step="0.000001" placeholder="${escapeHtml(cwPh)}" value="${escapeHtml(row.cacheWrite)}" title="缓存写价（美元 / 百万 token，留空则沿用自动匹配）">
+            </div>
+        </div>`;
+}
+
+/**
+ * Combine user-saved fuzzy rules with auto-discovered fuzzy/unmatched models
+ * from the active chat so the user immediately sees automatic match results and
+ * can edit any field (or leave them untouched to keep automatic matching).
+ */
+function buildFuzzyDisplayRows(savedRules, customModels, modelRedirects) {
+    const saved = normalizeFuzzyModels(savedRules).map(item => ({
+        ...item,
+        auto: false,
+        autoPattern: item.pattern,
+    }));
+
+    const customExact = new Set(
+        normalizeCustomModels(customModels)
+            .filter(item => item.enabled !== false && item.name)
+            .map(item => item.name.trim().toLowerCase()),
+    );
+    const redirectExact = new Set(
+        normalizeRedirects(modelRedirects)
+            .filter(item => item.from && item.to)
+            .map(item => item.from.trim().toLowerCase()),
+    );
+
+    const seenModels = new Set();
+    const autoRows = [];
+    const requests = listRequests().reverse();
+
+    for (const entry of requests) {
+        const model = String(entry.model ?? '').trim();
+        const lower = model.toLowerCase();
+        if (!lower || seenModels.has(lower)) {
+            continue;
+        }
+        seenModels.add(lower);
+
+        if (customExact.has(lower) || redirectExact.has(lower)) {
+            continue;
+        }
+
+        // If a saved rule (enabled or disabled) already covers this model, attach
+        // it as a sample model so the rule previews against the real captured name.
+        const coveredSaved = saved.find(rule => rule.pattern && (
+            rule.pattern.trim().toLowerCase() === lower
+            || findMatchingFuzzyRule(model, [{ ...rule, enabled: true }])
+        ));
+        if (coveredSaved) {
+            if (!coveredSaved.sampleModel) {
+                coveredSaved.sampleModel = model;
+            }
+            continue;
+        }
+
+        // Exact LiteLLM hits don't need fuzzy rules; surface fuzzy or unmatched models.
+        const resolved = resolvePrice(model);
+        if (resolved.found && !resolved.fuzzy) {
+            continue;
+        }
+
+        autoRows.push({
+            pattern: model,
+            targetModel: '',
+            input: '',
+            output: '',
+            cacheRead: '',
+            cacheWrite: '',
+            enabled: true,
+            auto: true,
+            autoPattern: model,
+            sampleModel: model,
+        });
+    }
+
+    return [...saved, ...autoRows];
+}
+
 function getDraftCustomModelNames() {
     const domRows = readCustomModelsFromDom();
     const source = domRows.length > 0 ? domRows : normalizeCustomModels(getSettings().customModels);
@@ -1580,12 +1939,15 @@ function getDraftCustomModelNames() {
 function getDraftBillingConfig() {
     const redirects = readRedirectsFromDom().filter(item => item.from && item.to);
     const customs = readCustomModelsFromDom().filter(item => item.name);
+    const fuzzies = readSavedFuzzyModelsFromDom();
     const saved = getSettings();
     const redirectList = document.getElementById('tm-redirect-list');
     const customList = document.getElementById('tm-custom-list');
+    const fuzzyList = document.getElementById('tm-fuzzy-list');
     return {
         modelRedirects: redirectList ? redirects : normalizeRedirects(saved.modelRedirects),
         customModels: customList ? customs : normalizeCustomModels(saved.customModels),
+        fuzzyModels: fuzzyList ? fuzzies : normalizeFuzzyModels(saved.fuzzyModels),
     };
 }
 
@@ -1600,6 +1962,12 @@ function describeModelMatch(modelName, billing) {
         return target.redirectedFrom
             ? { text: `✓ 重定向至自定义模型：${target.model}`, cls: 'tm-hint-ok' }
             : { text: '✓ 已匹配自定义模型', cls: 'tm-hint-ok' };
+    }
+    if (target.found && target.type === 'fuzzy') {
+        const suffix = target.hasOverride ? '（含自定义覆盖）' : '（自动匹配）';
+        return target.redirectedFrom
+            ? { text: `✓ 重定向并命中模糊规则「${target.fuzzyPattern}」→ ${target.model}${suffix}`, cls: 'tm-hint-ok' }
+            : { text: `✓ 命中模糊规则「${target.fuzzyPattern}」→ ${target.model}${suffix}`, cls: 'tm-hint-ok' };
     }
     if (target.found && target.type === 'catalogue') {
         const resolved = resolvePrice(target.model);
@@ -1624,6 +1992,25 @@ function describeModelMatch(modelName, billing) {
         return { text: 'ℹ 价格库尚未加载，请先点击「更新价格库」', cls: 'tm-hint-warn' };
     }
     return { text: '⚠ 未在价格库中找到，可能无法计价', cls: 'tm-hint-warn' };
+}
+
+function updateSectionCounts() {
+    const redirectCount = document.getElementById('tm-count-redirects');
+    if (redirectCount) {
+        redirectCount.textContent = String(readRedirectsFromDom().length);
+    }
+    const customCount = document.getElementById('tm-count-custom');
+    if (customCount) {
+        customCount.textContent = String(readCustomModelsFromDom().length);
+    }
+    const fuzzyCount = document.getElementById('tm-count-fuzzy');
+    if (fuzzyCount) {
+        const all = readAllFuzzyRowsFromDom();
+        const edited = all.filter(fuzzyRowHasOverrides).length;
+        fuzzyCount.textContent = edited > 0
+            ? `${all.length} · ${edited}已编辑`
+            : String(all.length);
+    }
 }
 
 function updateAllModelHints() {
@@ -1677,6 +2064,7 @@ function renderRedirects(rows) {
             },
         }));
     }
+    updateSectionCounts();
 }
 
 function renderCustomModels(rows) {
@@ -1687,6 +2075,172 @@ function renderCustomModels(rows) {
     container.innerHTML = rows.length
         ? rows.map(customRowHtml).join('')
         : '<div class="tm-model-empty">暂无自定义模型</div>';
+    updateSectionCounts();
+}
+
+function readFuzzyRowFromElement(rowEl) {
+    return {
+        pattern: rowEl.querySelector('.tm-in-pattern')?.value.trim() ?? '',
+        targetModel: rowEl.querySelector('.tm-in-target')?.value.trim() ?? '',
+        input: rowEl.querySelector('.tm-in-input')?.value.trim() ?? '',
+        output: rowEl.querySelector('.tm-in-output')?.value.trim() ?? '',
+        cacheRead: rowEl.querySelector('.tm-in-cache-read')?.value.trim() ?? '',
+        cacheWrite: rowEl.querySelector('.tm-in-cache-write')?.value.trim() ?? '',
+        enabled: rowEl.querySelector('.tm-in-enabled')?.checked !== false,
+        auto: rowEl.getAttribute('data-auto') === '1',
+        autoPattern: rowEl.getAttribute('data-auto-pattern') ?? '',
+        sampleModel: rowEl.getAttribute('data-sample-model') ?? '',
+    };
+}
+
+function readAllFuzzyRowsFromDom() {
+    const container = document.getElementById('tm-fuzzy-list');
+    if (!container) {
+        return [];
+    }
+    return [...container.querySelectorAll('.tm-fuzzy-row')].map(readFuzzyRowFromElement);
+}
+
+/**
+ * Only persist fuzzy rows that the user manually created or edited.
+ * Untouched auto-discovered rows stay live so catalogue updates flow through.
+ */
+function readSavedFuzzyModelsFromDom() {
+    return readAllFuzzyRowsFromDom()
+        .filter(shouldPersistFuzzyRow)
+        .map(({ pattern, targetModel, input, output, cacheRead, cacheWrite, enabled }) => ({
+            pattern,
+            targetModel,
+            input,
+            output,
+            cacheRead,
+            cacheWrite,
+            enabled,
+        }));
+}
+
+function refreshFuzzyRowPreview(rowEl) {
+    const row = readFuzzyRowFromElement(rowEl);
+    const customModels = readCustomModelsFromDom().filter(item => item.name);
+    const preview = previewFuzzyRule(row, { customModels, sampleModel: row.sampleModel || row.pattern });
+    const overridden = fuzzyRowHasOverrides(row);
+    const base = preview.basePrice;
+
+    const tag = rowEl.querySelector('.tm-fuzzy-tag');
+    if (tag) {
+        tag.textContent = !overridden ? '自动' : (preview.hasPriceOverride && base ? '部分覆盖' : '已编辑');
+        tag.className = `tm-fuzzy-tag ${overridden ? 'tm-fuzzy-tag-edited' : 'tm-fuzzy-tag-auto'}`;
+    }
+
+    const meta = rowEl.querySelector('.tm-fuzzy-meta');
+    if (meta) {
+        if (preview.baseModel) {
+            if (preview.hasPriceOverride) {
+                meta.textContent = `基准：${preview.baseModel}（含手动覆盖）`;
+            } else if (preview.hasTargetOverride) {
+                meta.textContent = `指定目标：${preview.baseModel}`;
+            } else {
+                meta.textContent = `自动匹配：${preview.baseModel}`;
+            }
+        } else if (preview.hasPriceOverride) {
+            meta.textContent = '仅使用手动填写的单价';
+        } else {
+            meta.textContent = '未自动匹配价格库，可指定目标模型或手动填价';
+        }
+    }
+
+    const targetEl = rowEl.querySelector('.tm-in-target');
+    if (targetEl) {
+        targetEl.placeholder = preview.autoModel
+            ? `目标模型（自动：${preview.autoModel}）`
+            : '目标模型（留空 = 自动匹配）';
+        targetEl.classList.toggle('tm-is-override', Boolean(row.targetModel));
+    }
+
+    const crVal = base ? (Number.isFinite(base.cacheReadCost) ? base.cacheReadCost : base.inputCost) : null;
+    const cwVal = base ? (Number.isFinite(base.cacheWriteCost) ? base.cacheWriteCost : base.inputCost) : null;
+    const numPairs = [
+        ['.tm-in-input', row.input, base ? `输入 自动:${formatPerMillionPlain(base.inputCost)}` : '输入价 /百万'],
+        ['.tm-in-output', row.output, base ? `输出 自动:${formatPerMillionPlain(base.outputCost)}` : '输出价 /百万'],
+        ['.tm-in-cache-read', row.cacheRead, crVal !== null ? `缓读 自动:${formatPerMillionPlain(crVal)}` : '缓读价（可选）'],
+        ['.tm-in-cache-write', row.cacheWrite, cwVal !== null ? `缓写 自动:${formatPerMillionPlain(cwVal)}` : '缓写价（可选）'],
+    ];
+    for (const [sel, val, ph] of numPairs) {
+        const el = rowEl.querySelector(sel);
+        if (!el) {
+            continue;
+        }
+        el.placeholder = ph;
+        el.classList.toggle('tm-is-override', val !== '');
+    }
+
+    const topRow = rowEl.querySelector('.tm-fuzzy-top');
+    const existingReset = rowEl.querySelector('.tm-row-reset');
+    const shouldShowReset = overridden;
+    if (shouldShowReset && !existingReset && topRow) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tm-row-reset';
+        btn.title = '恢复自动匹配（清空手动覆盖）';
+        btn.setAttribute('aria-label', '恢复自动');
+        btn.textContent = '↺';
+        const delBtn = topRow.querySelector('.tm-row-del');
+        if (delBtn) {
+            topRow.insertBefore(btn, delBtn);
+        } else {
+            topRow.appendChild(btn);
+        }
+    } else if (!shouldShowReset && existingReset) {
+        existingReset.remove();
+    }
+    updateSectionCounts();
+}
+
+function refreshAllFuzzyRowPreviews() {
+    const container = document.getElementById('tm-fuzzy-list');
+    if (!container) {
+        return;
+    }
+    for (const rowEl of container.querySelectorAll('.tm-fuzzy-row')) {
+        refreshFuzzyRowPreview(rowEl);
+    }
+}
+
+function renderFuzzyModels(rows) {
+    const container = document.getElementById('tm-fuzzy-list');
+    if (!container) {
+        return;
+    }
+    destroyFuzzyCombos();
+    const customModels = readCustomModelsFromDom().filter(item => item.name);
+    container.innerHTML = rows.length
+        ? rows.map(row => fuzzyRowHtml(row, customModels)).join('')
+        : '<div class="tm-model-empty">当前无待模糊匹配的模型，可点击下方手动添加规则</div>';
+
+    for (const rowEl of container.querySelectorAll('.tm-fuzzy-row')) {
+        const targetInput = rowEl.querySelector('.tm-in-target');
+        if (targetInput) {
+            fuzzyCombos.push(attachModelCombo(targetInput, {
+                getExtraModels: getDraftCustomModelNames,
+                onCommit: () => {
+                    refreshFuzzyRowPreview(rowEl);
+                    setSettingsDirty(true);
+                    updateAllModelHints();
+                },
+            }));
+        }
+    }
+    updateSectionCounts();
+}
+
+function refreshFuzzyListFromSettings() {
+    const settings = getSettings();
+    const rows = buildFuzzyDisplayRows(
+        settings.fuzzyModels,
+        settings.customModels,
+        settings.modelRedirects,
+    );
+    renderFuzzyModels(rows);
 }
 
 function readRedirectsFromDom() {
@@ -1720,12 +2274,38 @@ function rowIndex(container, target) {
     return row ? [...container.children].indexOf(row) : -1;
 }
 
+function bindCollapsibleSections() {
+    const body = document.getElementById('tm-settings-body');
+    if (!body) {
+        return;
+    }
+    body.addEventListener('click', event => {
+        const head = event.target?.closest?.('.tm-collapsible-head');
+        if (!head) {
+            return;
+        }
+        const section = head.closest('.tm-collapsible');
+        if (!section) {
+            return;
+        }
+        const collapsed = section.classList.toggle('tm-collapsed');
+        head.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    });
+}
+
 function bindModelListEditors(settings) {
+    bindCollapsibleSections();
     renderRedirects(normalizeRedirects(settings.modelRedirects));
     renderCustomModels(normalizeCustomModels(settings.customModels));
+    renderFuzzyModels(buildFuzzyDisplayRows(
+        settings.fuzzyModels,
+        settings.customModels,
+        settings.modelRedirects,
+    ));
 
     const redirectList = document.getElementById('tm-redirect-list');
     document.getElementById('tm-add-redirect')?.addEventListener('click', () => {
+        document.getElementById('tm-sec-redirects')?.classList.remove('tm-collapsed');
         const rows = readRedirectsFromDom();
         rows.push({ from: '', to: '' });
         renderRedirects(rows);
@@ -1751,6 +2331,7 @@ function bindModelListEditors(settings) {
 
     const customList = document.getElementById('tm-custom-list');
     document.getElementById('tm-add-custom')?.addEventListener('click', () => {
+        document.getElementById('tm-sec-custom')?.classList.remove('tm-collapsed');
         const rows = readCustomModelsFromDom();
         rows.push({ name: '', input: '', output: '', cacheRead: '', cacheWrite: '', enabled: true });
         renderCustomModels(rows);
@@ -1767,16 +2348,88 @@ function bindModelListEditors(settings) {
         }
         renderCustomModels(rows);
         setSettingsDirty(true);
+        refreshAllFuzzyRowPreviews();
         updateAllModelHints();
     });
     customList?.addEventListener('input', () => {
         setSettingsDirty(true);
+        refreshAllFuzzyRowPreviews();
         updateAllModelHints();
     });
     customList?.addEventListener('change', () => {
         setSettingsDirty(true);
+        refreshAllFuzzyRowPreviews();
         updateAllModelHints();
     });
+
+    const fuzzyList = document.getElementById('tm-fuzzy-list');
+    document.getElementById('tm-add-fuzzy')?.addEventListener('click', () => {
+        document.getElementById('tm-sec-fuzzy')?.classList.remove('tm-collapsed');
+        const rows = readAllFuzzyRowsFromDom();
+        rows.unshift({
+            pattern: '',
+            targetModel: '',
+            input: '',
+            output: '',
+            cacheRead: '',
+            cacheWrite: '',
+            enabled: true,
+            auto: false,
+            autoPattern: '',
+            sampleModel: '',
+        });
+        renderFuzzyModels(rows);
+        setSettingsDirty(true);
+    });
+    fuzzyList?.addEventListener('click', event => {
+        const rowEl = event.target.closest('.tm-fuzzy-row');
+        if (!rowEl) {
+            return;
+        }
+        if (event.target.closest('.tm-row-del')) {
+            const rows = readAllFuzzyRowsFromDom();
+            const index = rowIndex(fuzzyList, event.target);
+            if (index >= 0) {
+                rows.splice(index, 1);
+            }
+            renderFuzzyModels(rows);
+            setSettingsDirty(true);
+            updateAllModelHints();
+            return;
+        }
+        if (event.target.closest('.tm-row-reset')) {
+            const isAuto = rowEl.getAttribute('data-auto') === '1';
+            if (isAuto) {
+                const patternEl = rowEl.querySelector('.tm-in-pattern');
+                if (patternEl) {
+                    patternEl.value = rowEl.getAttribute('data-auto-pattern') ?? '';
+                }
+            }
+            for (const sel of ['.tm-in-target', '.tm-in-input', '.tm-in-output', '.tm-in-cache-read', '.tm-in-cache-write']) {
+                const inputEl = rowEl.querySelector(sel);
+                if (inputEl) {
+                    inputEl.value = '';
+                }
+            }
+            const enabledEl = rowEl.querySelector('.tm-in-enabled');
+            if (enabledEl) {
+                enabledEl.checked = true;
+            }
+            refreshFuzzyRowPreview(rowEl);
+            setSettingsDirty(true);
+            updateAllModelHints();
+        }
+    });
+    const onFuzzyEdit = event => {
+        const rowEl = event.target.closest('.tm-fuzzy-row');
+        if (rowEl) {
+            refreshFuzzyRowPreview(rowEl);
+        }
+        setSettingsDirty(true);
+        updateAllModelHints();
+    };
+    fuzzyList?.addEventListener('input', onFuzzyEdit);
+    fuzzyList?.addEventListener('change', onFuzzyEdit);
 }
 
 function bindSettingsInputs() {
@@ -2108,6 +2761,7 @@ function handleSaveSettings() {
     current.bgOpacity = clampSize(Number(document.getElementById('tm-set-opacity').value), 0, 100);
     current.modelRedirects = readRedirectsFromDom().filter(item => item.from && item.to);
     current.customModels = readCustomModelsFromDom().filter(item => item.name);
+    current.fuzzyModels = readSavedFuzzyModelsFromDom();
     saveSettings();
 
     saveMarkers({
@@ -2117,6 +2771,7 @@ function handleSaveSettings() {
     applyClassification();
     applyPanelTheme();
     setSettingsDirty(false);
+    refreshFuzzyListFromSettings();
     updateAllModelHints();
 
     // Costs are computed at display time, so a refresh re-prices every request
@@ -2155,6 +2810,11 @@ async function handleUpdatePrices() {
         }
         updatePriceStatus();
         updatePriceBanner();
+        if (settingsDirty) {
+            refreshAllFuzzyRowPreviews();
+        } else {
+            refreshFuzzyListFromSettings();
+        }
         updateAllModelHints();
         refreshPanel({ force: true });
     }
@@ -2307,6 +2967,9 @@ function modelPriceTooltip(priced) {
     const lines = [`模型：${priced.pricingModel || '—'}`];
     if (priced.redirectedFrom) {
         lines.push(`（已从 ${priced.redirectedFrom} 重定向）`);
+    }
+    if (priced.fuzzyPattern) {
+        lines.push(`（模糊规则：${priced.fuzzyPattern}${priced.hasFuzzyOverride ? ' · 含手动覆盖' : ' · 自动匹配'}）`);
     }
     lines.push(`输入：${formatRatePerMillion(price.inputCost) ?? '—'}`);
     lines.push(`输出：${formatRatePerMillion(price.outputCost) ?? '—'}`);
@@ -2942,6 +3605,7 @@ export function mountPanel() {
 export function unmountPanel() {
     bound = false;
     editingRequestId = null;
+    pendingImport = null;
     panelDirty = false;
     settingsDirty = false;
     latestEntriesById.clear();

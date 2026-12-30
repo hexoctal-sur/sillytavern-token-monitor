@@ -327,6 +327,42 @@
     color: var(--tm-accent);
 }
 
+#token_monitor_panel .tm-export-divider {
+    height: 1px;
+    margin: 3px 4px;
+    background: var(--tm-border);
+}
+
+#token_monitor_panel .tm-hidden {
+    display: none !important;
+}
+
+/* ---------- import confirmation bar ---------- */
+
+#token_monitor_panel .tm-import-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex: 0 0 auto;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(124, 140, 255, 0.12);
+    border: 1px solid rgba(124, 140, 255, 0.36);
+}
+
+#token_monitor_panel .tm-import-info {
+    font-size: 11px;
+    line-height: 1.4;
+    word-break: break-all;
+}
+
+#token_monitor_panel .tm-import-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    justify-content: flex-end;
+}
+
 /* ---------- body / hero KPI summary ---------- */
 
 #token_monitor_panel .tm-body {
@@ -1338,12 +1374,79 @@
     padding: 5px 8px !important;
 }
 
-/* ---------- model redirects & custom models ---------- */
+/* ---------- collapsible model sections ---------- */
+
+#token_monitor_panel .tm-collapsible {
+    margin-top: 4px;
+    border-radius: 10px;
+    border: 1px solid var(--tm-border);
+    background: var(--tm-surface);
+    overflow: hidden;
+}
+
+#token_monitor_panel .tm-collapsible-head {
+    appearance: none;
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: var(--tm-font);
+    font: inherit;
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+    text-align: left;
+    transition: background 0.14s ease;
+}
+
+#token_monitor_panel .tm-collapsible-head:hover {
+    background: var(--tm-surface-hover);
+}
+
+#token_monitor_panel .tm-collapsible-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    font-weight: 650;
+}
+
+#token_monitor_panel .tm-collapsible-count {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--tm-surface-2);
+    border: 1px solid var(--tm-border);
+    color: var(--tm-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+#token_monitor_panel .tm-collapsible.tm-collapsed .tm-collapsible-head .tm-chevron-svg {
+    transform: rotate(-90deg);
+}
+
+#token_monitor_panel .tm-collapsible-body {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 9px 9px;
+    border-top: 1px solid var(--tm-border);
+}
+
+#token_monitor_panel .tm-collapsible.tm-collapsed .tm-collapsible-body {
+    display: none;
+}
+
+/* ---------- model redirects, custom & fuzzy models ---------- */
 
 #token_monitor_panel .tm-subnote {
     font-size: 10.5px;
     color: var(--tm-subtle);
-    margin-top: -3px;
+    margin-top: 0;
+    line-height: 1.4;
 }
 
 #token_monitor_panel .tm-model-list {
@@ -1440,6 +1543,101 @@
 #token_monitor_panel .tm-row-del:hover {
     background: rgba(248, 113, 113, 0.26);
     border-color: rgba(248, 113, 113, 0.65);
+}
+
+#token_monitor_panel .tm-row-reset {
+    flex: 0 0 auto;
+    appearance: none;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    border: 1px solid var(--tm-border-strong);
+    background: var(--tm-surface-2);
+    color: var(--tm-muted);
+    cursor: pointer;
+    font-size: 11px;
+    line-height: 1;
+}
+
+#token_monitor_panel .tm-row-reset:hover {
+    color: var(--tm-font);
+    border-color: var(--tm-accent);
+    background: rgba(124, 140, 255, 0.2);
+}
+
+/* ---------- fuzzy model rows ---------- */
+
+#token_monitor_panel .tm-fuzzy-row {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+#token_monitor_panel .tm-fuzzy-top {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+}
+
+#token_monitor_panel .tm-fuzzy-top .tm-in-pattern {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+#token_monitor_panel .tm-fuzzy-tag {
+    flex: 0 0 auto;
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    white-space: nowrap;
+}
+
+#token_monitor_panel .tm-fuzzy-tag-auto {
+    background: rgba(52, 211, 153, 0.14);
+    color: var(--tm-plot);
+    border: 1px solid rgba(52, 211, 153, 0.32);
+}
+
+#token_monitor_panel .tm-fuzzy-tag-edited {
+    background: rgba(124, 140, 255, 0.18);
+    color: var(--tm-accent);
+    border: 1px solid rgba(124, 140, 255, 0.42);
+}
+
+#token_monitor_panel .tm-fuzzy-meta {
+    font-size: 10px;
+    color: var(--tm-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#token_monitor_panel .tm-fuzzy-target-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+#token_monitor_panel .tm-fuzzy-target-row .tm-in-target {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+#token_monitor_panel .tm-fuzzy-nums {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px;
+}
+
+#token_monitor_panel .tm-fuzzy-nums .tm-in-num {
+    width: 100%;
+    min-width: 0;
+}
+
+#token_monitor_panel .tm-model-row input.tm-is-override {
+    border-color: rgba(124, 140, 255, 0.62);
+    background: rgba(124, 140, 255, 0.1);
 }
 
 /* ---------- batch fix & action buttons ---------- */
