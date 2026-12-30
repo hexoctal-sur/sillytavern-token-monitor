@@ -206,6 +206,7 @@
 /* ---------- header ---------- */
 
 #token_monitor_panel .tm-header {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -409,6 +410,10 @@
 
 #token_monitor_panel .tm-banner-btn:hover {
     background: rgba(251, 191, 36, 0.34);
+}
+
+#token_monitor_panel .tm-total {
+    flex: 0 0 auto;
 }
 
 #token_monitor_panel .tm-total-card {
@@ -819,6 +824,10 @@
     gap: 6px;
 }
 
+#token_monitor_panel .tm-requests > * {
+    flex-shrink: 0;
+}
+
 #token_monitor_panel .tm-request {
     border-radius: 10px;
     border: 1px solid var(--tm-border);
@@ -1146,6 +1155,7 @@
 }
 
 #token_monitor_panel .tm-settings-head {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1183,6 +1193,13 @@
     overflow-y: auto;
     min-height: 0;
     flex: 1 1 auto;
+}
+
+/* Prevent Flexbox from shrinking any form block inside the scrollable container
+   (items with overflow:hidden otherwise default to min-height:0 and collapse to
+   2px border lines when the settings list is taller than the panel). */
+#token_monitor_panel .tm-settings-body > * {
+    flex-shrink: 0;
 }
 
 #token_monitor_panel .tm-settings-note {
@@ -1377,21 +1394,28 @@
 /* ---------- collapsible model sections ---------- */
 
 #token_monitor_panel .tm-collapsible {
+    flex: 0 0 auto;
     margin-top: 4px;
     border-radius: 10px;
-    border: 1px solid var(--tm-border);
+    border: 1px solid var(--tm-border-strong);
     background: var(--tm-surface);
-    overflow: hidden;
 }
 
 #token_monitor_panel .tm-collapsible-head {
     appearance: none;
+    -webkit-appearance: none;
     width: 100%;
-    border: none;
-    background: transparent;
-    color: var(--tm-font);
-    font: inherit;
+    min-height: 36px;
+    height: auto;
+    margin: 0;
     padding: 8px 10px;
+    border: none;
+    border-radius: 9px;
+    box-shadow: none;
+    background: transparent;
+    color: var(--tm-font) !important;
+    font: inherit;
+    line-height: 1.4;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1399,6 +1423,10 @@
     cursor: pointer;
     text-align: left;
     transition: background 0.14s ease;
+}
+
+#token_monitor_panel .tm-collapsible:not(.tm-collapsed) .tm-collapsible-head {
+    border-radius: 9px 9px 0 0;
 }
 
 #token_monitor_panel .tm-collapsible-head:hover {
@@ -1750,11 +1778,11 @@
 /* ---------- help disclosure ---------- */
 
 #token_monitor_panel .tm-help {
+    flex: 0 0 auto;
     margin-top: 2px;
     border: 1px solid var(--tm-border);
     border-radius: 9px;
     background: var(--tm-surface);
-    overflow: hidden;
 }
 
 #token_monitor_panel .tm-help > summary {

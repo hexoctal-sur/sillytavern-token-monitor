@@ -2274,6 +2274,15 @@ function rowIndex(container, target) {
     return row ? [...container.children].indexOf(row) : -1;
 }
 
+function expandCollapsibleSection(sectionId) {
+    const section = document.getElementById(sectionId);
+    if (!section) {
+        return;
+    }
+    section.classList.remove('tm-collapsed');
+    section.querySelector('.tm-collapsible-head')?.setAttribute('aria-expanded', 'true');
+}
+
 function bindCollapsibleSections() {
     const body = document.getElementById('tm-settings-body');
     if (!body) {
@@ -2305,7 +2314,7 @@ function bindModelListEditors(settings) {
 
     const redirectList = document.getElementById('tm-redirect-list');
     document.getElementById('tm-add-redirect')?.addEventListener('click', () => {
-        document.getElementById('tm-sec-redirects')?.classList.remove('tm-collapsed');
+        expandCollapsibleSection('tm-sec-redirects');
         const rows = readRedirectsFromDom();
         rows.push({ from: '', to: '' });
         renderRedirects(rows);
@@ -2331,7 +2340,7 @@ function bindModelListEditors(settings) {
 
     const customList = document.getElementById('tm-custom-list');
     document.getElementById('tm-add-custom')?.addEventListener('click', () => {
-        document.getElementById('tm-sec-custom')?.classList.remove('tm-collapsed');
+        expandCollapsibleSection('tm-sec-custom');
         const rows = readCustomModelsFromDom();
         rows.push({ name: '', input: '', output: '', cacheRead: '', cacheWrite: '', enabled: true });
         renderCustomModels(rows);
@@ -2364,7 +2373,7 @@ function bindModelListEditors(settings) {
 
     const fuzzyList = document.getElementById('tm-fuzzy-list');
     document.getElementById('tm-add-fuzzy')?.addEventListener('click', () => {
-        document.getElementById('tm-sec-fuzzy')?.classList.remove('tm-collapsed');
+        expandCollapsibleSection('tm-sec-fuzzy');
         const rows = readAllFuzzyRowsFromDom();
         rows.unshift({
             pattern: '',
